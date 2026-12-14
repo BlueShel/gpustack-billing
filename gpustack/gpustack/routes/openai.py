@@ -25,6 +25,7 @@ from gpustack.api.exceptions import (
 )
 from gpustack.api.responses import StreamingResponseWithStatusCode
 from gpustack import envs
+from gpustack.billing.budgets import guard
 from gpustack.http_proxy.load_balancer import LoadBalancer
 from gpustack.routes.model_common import build_category_conditions
 from gpustack.schemas.models import Model, servable_instances
@@ -222,6 +223,9 @@ async def proxy_request_by_model(
                 message="Model not found",
                 is_openai_exception=True,
             )
+        # 非内部压测的直连推理请求在解析模型名后执行计费硬预算拦截。
+        if not getattr(request.state, "internal_inference", False):
+            await guard.authorize_direct_inference(session, request, model_name, user)
         model_route_service = ModelRouteService(session)
         route_targets: List[RouteTargetResolution] = (
             await model_route_service.resolve_route_targets(model_name)
@@ -264,6 +268,7 @@ async def proxy_request_by_model(
         # is @locked_cached so repeat hits within the same session are cheap.
         model_route = await model_route_service.get_by_name(model_name)
         request.state.model_route_id = model_route.id if model_route else None
+        request.state.model_route_name = model_route.name if model_route else None
 
         mutate_request(request, model_name, body_json, form_data)
 

@@ -26,7 +26,7 @@ from gpustack.server.metrics_collector import (
 )
 
 
-def _snapshot_for(user, *, organization_id=None):
+def _snapshot_for(user, *, organization_id=None, verified_consumer_id=None):
     """Run ``_build_metric_snapshot`` for a model-less cookie metric (no
     api_key) attributed to ``user``. Mirrors OSS Playground traffic."""
     metric = ModelUsageMetrics(
@@ -44,6 +44,7 @@ def _snapshot_for(user, *, organization_id=None):
         {},  # cluster_names_by_id
         {},  # route_name_by_id
         {},  # route_owner_by_id
+        verified_consumer_id,
     )
 
 
@@ -97,9 +98,9 @@ def test_consumer_fallback_admin_attributes_to_self():
 
 
 def test_consumer_org_header_wins_over_fallback():
-    # Enterprise cookie path: organization_id present → fallback must not run.
+    # 已通过成员资格校验的组织优先于个人归属。
     user = SimpleNamespace(id=5, name="carol", kind=PrincipalType.USER, is_admin=False)
-    snapshot = _snapshot_for(user, organization_id="42")
+    snapshot = _snapshot_for(user, organization_id="42", verified_consumer_id=42)
     assert snapshot["consumer_principal_id"] == 42
 
 
@@ -186,14 +187,13 @@ def test_make_buffer_key():
         model_route_id=9,
         completed_at=_FIXED_COMPLETED_AT_MS,
     )
-    # Segment order: model_id, provider_id, model, user_id, access_key,
-    # organization_id, model_route_id, operation, date.
-    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc..9..{_FIXED_DATE_ISO}"
+    # 缓冲键包含组织归属、未验证请求标识及路由名称快照。
+    assert _make_buffer_key(m) == f"1..qwen3-0.6b.2.abc....9...{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_none_fields():
     m = ModelUsageMetrics(model="qwen3-0.6b", completed_at=_FIXED_COMPLETED_AT_MS)
-    assert _make_buffer_key(m) == f"..qwen3-0.6b......{_FIXED_DATE_ISO}"
+    assert _make_buffer_key(m) == f"..qwen3-0.6b.........{_FIXED_DATE_ISO}"
 
 
 def test_make_buffer_key_route_separates_otherwise_identical_metrics():

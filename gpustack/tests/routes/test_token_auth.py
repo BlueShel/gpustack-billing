@@ -16,7 +16,7 @@ access-log attribution and the rate-limit consumer dimension.
 import logging
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -31,6 +31,7 @@ from gpustack.api.auth import (
     GATEWAY_DOWNSTREAM_CONN_HEADER,
 )
 from gpustack.api.exceptions import ForbiddenException, UnauthorizedException
+from gpustack.billing.budgets import guard
 from gpustack.extension import Plugin, PluginContext
 from gpustack.routes.token import server_auth
 from gpustack.schemas.api_keys import PermissionScope
@@ -52,7 +53,7 @@ def _request(headers):
     request.cookies = {}
     request.app = SimpleNamespace(
         state=SimpleNamespace(
-            jwt_manager=JWTManager(secret_key="jwt-secret"),
+            jwt_manager=JWTManager(secret_key="unit-test-signing-key-32-bytes-minimum"),
             server_config=SimpleNamespace(
                 gateway_mode=None,
                 get_derived_gateway_token=lambda: GATEWAY_TOKEN,
@@ -81,6 +82,16 @@ def _api_key(**overrides):
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+@pytest.fixture(autouse=True)
+def budget_guard(monkeypatch):
+    """为网关认证单测桩化计费硬预算拦截器，避免依赖真实计费数据库。"""
+    enforce = AsyncMock(return_value=None)
+    enforce_marker = AsyncMock(return_value=None)
+    monkeypatch.setattr(guard, "enforce_resource_request", enforce)
+    monkeypatch.setattr(guard, "enforce_for_gateway_marker", enforce_marker)
+    return enforce, enforce_marker
 
 
 @pytest.fixture
@@ -443,7 +454,8 @@ async def test_the_marker_carries_no_upstream_credential(monkeypatch, route_poli
     claims = request.app.state.jwt_manager.decode_jwt_data(
         response.headers[AUTH_CACHE_HEADER]
     )
-    assert set(claims) == {"consumer", "model", "conn"}
+    assert set(claims) == {"consumer", "model", "conn", "org_id", "org_header"}
+    assert claims["org_id"] == 7
 
 
 CONN = "10.42.0.1:64586"
@@ -481,11 +493,9 @@ def _mint_marker(monkeypatch, route_policy, conn=CONN):
 
 @pytest.mark.asyncio
 async def test_a_marker_short_circuits_on_the_connection_it_was_minted_on(
-    monkeypatch, route_policy
+    monkeypatch, route_policy, budget_guard
 ):
-    """The legitimate fallback: an internal redirect on the same client
-    connection. It carries no credential and no gateway token -- the marker and
-    the matching connection are the whole of what authorises it."""
+    """网关回退请求通过连接和令牌验证后仍需检查硬预算。"""
     marker, consumer = await _mint_marker(monkeypatch, route_policy)()
 
     # A fresh authenticate that would reject anything reaching it, to prove the
@@ -495,19 +505,29 @@ async def test_a_marker_short_circuits_on_the_connection_it_was_minted_on(
 
     monkeypatch.setattr("gpustack.routes.token.authenticate_request", _reject)
 
-    response = await server_auth(
-        _request(
-            {
-                AUTH_CACHE_HEADER: marker,
-                "x-higress-llm-model": MODEL,
-                GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
-            }
-        ),
-        session=object(),
-    )
+    headers = {
+        AUTH_CACHE_HEADER: marker,
+        "x-higress-llm-model": MODEL,
+        GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+    }
+    session = object()
+    with pytest.raises(UnauthorizedException):
+        await server_auth(_request(headers), session=session)
+    budget_guard[1].assert_not_awaited()
+
+    request = _request({**headers, GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN})
+    response = await server_auth(request, session=session)
 
     assert response.status_code == 200
     assert response.headers["X-Mse-Consumer"] == consumer
+    budget_guard[1].assert_awaited_once_with(
+        session, request, consumer, MODEL, owner_principal_id=7
+    )
+
+    budget_guard[1].side_effect = ForbiddenException(message="Billing budget exceeded")
+    with pytest.raises(ForbiddenException) as excinfo:
+        await server_auth(request, session=session)
+    assert excinfo.value.message == "Billing budget exceeded"
 
 
 @pytest.mark.asyncio
@@ -631,3 +651,31 @@ def test_consumer_golden_value():
         _build_consumer("3192253c1f4a9b7e", _principal())
         == "3192253c1f4a9b7e.gpustack-7"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ratio, ttl", [(None, 300), (0, 30), (94, 30), (95, 5)])
+async def test_marker_expiration_uses_budget_ratio(
+    monkeypatch, route_policy, budget_guard, ratio, ttl
+):
+    """根据硬预算消耗比例动态缩短认证缓存标记的过期时间。"""
+    budget_guard[0].return_value = ratio
+    request = _request(
+        {
+            GATEWAY_AUTH_TOKEN_HEADER: GATEWAY_TOKEN,
+            "x-higress-llm-model": MODEL,
+            GATEWAY_DOWNSTREAM_CONN_HEADER: CONN,
+        }
+    )
+    route_policy["policy"] = AccessPolicyEnum.PUBLIC
+    jwt_manager = request.app.state.jwt_manager
+
+    create_token = Mock(wraps=jwt_manager.create_token)
+    monkeypatch.setattr(jwt_manager, "create_token", create_token)
+
+    response = await server_auth(request, session=object())
+
+    assert response.headers["X-Mse-Consumer"] == "none"
+    assert response.headers[AUTH_CACHE_HEADER]
+    assert create_token.call_args.kwargs["expires_delta"].total_seconds() == ttl
+    assert budget_guard[0].call_args.kwargs["user"] is None

@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Dict, List, Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import StreamingResponse
 
@@ -21,6 +21,7 @@ from gpustack.api.tenant import (
     validate_owner_principal,
 )
 from sqlmodel import select
+from gpustack.billing.budgets import guard
 from gpustack.gpu_instances import validate_k8s_object_name
 
 from gpustack.schemas import (
@@ -131,6 +132,7 @@ async def create_gpu_instance_persistent_volume(
     session: SessionDep,
     ctx: TenantContextDep,
     create_obj: GPUInstancePersistentVolumeCreate,
+    request: Request = None,
 ):
     if create_obj.owner_principal_id is None:
         create_obj.owner_principal_id = (
@@ -143,6 +145,15 @@ async def create_gpu_instance_persistent_volume(
         allow_member=True,
     )
 
+    # 创建持久卷前按消费方组织与操作用户校验持久卷资源的计费硬预算限额。
+    await guard.enforce_resource_request(
+        session,
+        request,
+        owner_principal_id=create_obj.owner_principal_id,
+        resource_category="persistent_volume",
+        user=ctx.user,
+        actor_user_id=ctx.user.id,
+    )
     persistent_volume_type_id = await _validate_create_obj(session, ctx, create_obj)
 
     existed = await GPUInstancePersistentVolume.exist_by_fields(

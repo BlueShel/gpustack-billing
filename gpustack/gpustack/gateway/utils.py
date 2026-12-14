@@ -17,7 +17,7 @@ from typing import (
     Callable,
     Set,
 )
-from tenacity import retry, stop_after_attempt, wait_fixed
+from tenacity import retry, retry_if_not_exception_type, stop_after_attempt, wait_fixed
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import Headers
@@ -995,25 +995,27 @@ def mcp_ingress_equal(
     if len(existing.spec.rules or []) != len(expected.spec.rules or []):
         return False
 
-    for existing_rule, expected_rule in zip(
-        existing.spec.rules or [], expected.spec.rules or []
-    ):
-        if getattr(existing_rule, 'host', None) != getattr(expected_rule, 'host', None):
-            return False
-        if existing_rule.http is None or expected_rule.http is None:
-            return False
-        if len(existing_rule.http.paths or []) != len(expected_rule.http.paths or []):
-            return False
-        for existing_path, expected_path in zip(
-            existing_rule.http.paths or [], expected_rule.http.paths or []
-        ):
-            if existing_path.path != expected_path.path:
-                return False
-            if existing_path.path_type != expected_path.path_type:
-                return False
-            if existing_path.backend.resource != expected_path.backend.resource:
-                return False
-    return True
+    return all(
+        _ingress_rule_equal(existing_rule, expected_rule)
+        for existing_rule, expected_rule in zip(
+            existing.spec.rules or [], expected.spec.rules or []
+        )
+    )
+
+
+def _ingress_rule_equal(existing, expected):
+    """比较入口规则的主机、路径及后端资源。"""
+    if getattr(existing, 'host', None) != getattr(expected, 'host', None):
+        return False
+    if existing.http is None or expected.http is None:
+        return False
+    existing_paths = existing.http.paths or []
+    expected_paths = expected.http.paths or []
+    return len(existing_paths) == len(expected_paths) and all(
+        (left.path, left.path_type, left.backend.resource)
+        == (right.path, right.path_type, right.backend.resource)
+        for left, right in zip(existing_paths, expected_paths)
+    )
 
 
 def scale_weight(weight_instance_pairs: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
@@ -1112,21 +1114,7 @@ async def ensure_model_ingress(
     included_proxy_route: Optional[bool] = False,
     extra_annotations: Optional[Dict[str, str]] = None,
 ):
-    """
-    Ensure the model ingress resource in Kubernetes matches the desired state.
-
-    Parameters:
-        ingress_name (str): The name of the ingress resource.
-        namespace (str): The Kubernetes namespace for the ingress resource.
-        destinations (DestinationTupleList): Weighted list of MCP Bridge registries for traffic routing.
-        route_name (str): The name of the model route for which ingress is managed.
-        event_type (EventType): The event type (CREATED, UPDATED, DELETED) triggering reconciliation.
-        networking_api (k8s_client.NetworkingV1Api): The Kubernetes networking API client.
-        hostname (Optional[str]): The external hostname for ingress routing.
-        tls_secret_name (Optional[str]): TLS secret name for HTTPS ingress.
-        included_generic_route (bool): Whether to include a generic '/' route for fallback traffic. Used in worker gateway.
-        included_proxy_route (bool): Whether to include a proxy route for model traffic (e.g., /model/proxy/{model_name}). Used in server gateway.
-    """
+    """按事件更新 Kubernetes 模型入口，并继承锚点入口的 TLS 配置。"""
     if event_type == EventType.DELETED or not destinations:
         try:
             await networking_api.delete_namespaced_ingress(
@@ -1191,20 +1179,7 @@ async def ensure_model_ingress(
         )
         if not is_equal:
             existing_ingress.spec = expected_ingress.spec
-            metadata = existing_ingress.metadata or k8s_client.V1ObjectMeta()
-            metadata.annotations = metadata.annotations or {}
-            expected_higress_keys = set()
-            for key, value in (expected_ingress.metadata.annotations or {}).items():
-                if key.startswith("higress.io"):
-                    metadata.annotations[key] = value
-                    expected_higress_keys.add(key)
-            to_delete = [
-                key
-                for key in metadata.annotations.keys()
-                if key.startswith("higress.io") and key not in expected_higress_keys
-            ]
-            for key in to_delete:
-                del metadata.annotations[key]
+            _sync_model_ingress_annotations(existing_ingress, expected_ingress)
 
             await networking_api.replace_namespaced_ingress(
                 name=ingress_name,
@@ -1216,13 +1191,69 @@ async def ensure_model_ingress(
             )
 
 
-@retry(stop=stop_after_attempt(5), wait=wait_fixed(2))
+def _sync_model_ingress_annotations(existing, expected):
+    """保留其他注解，并按声明同步 Higress 注解。"""
+    metadata = existing.metadata or k8s_client.V1ObjectMeta()
+    metadata.annotations = {
+        key: value
+        for key, value in (metadata.annotations or {}).items()
+        if not key.startswith("higress.io")
+    }
+    metadata.annotations.update(
+        {
+            key: value
+            for key, value in (expected.metadata.annotations or {}).items()
+            if key.startswith("higress.io")
+        }
+    )
+    existing.metadata = metadata
+
+
+def _verify_managed_wasm_plugin(plugin, labels, namespace, name):
+    """校验网关插件属于当前服务端管理范围。"""
+    if not match_labels(plugin.metadata.get("labels", {}), labels):
+        raise _UnmanagedWasmPluginError(f"WasmPlugin {namespace}/{name} is not managed")
+
+
+def _comparable_wasm_spec(spec: Optional[WasmPluginSpec]) -> Dict[str, Any]:
+    """归一化 WasmPlugin 规格字典，消除 Higress 省略默认 FAIL_CLOSE 的回读差异。"""
+    if spec is None:
+        return {}
+    dumped = spec.model_dump(exclude_none=True)
+    # Higress 解析器在落盘与响应中会省略零值默认 FAIL_CLOSE，与 None 等价。
+    if dumped.get("failStrategy") == "FAIL_CLOSE":
+        dumped.pop("failStrategy", None)
+    return dumped
+
+
+def _verify_wasm_write(result, expected, labels, namespace, name):
+    """核验 Kubernetes 返回的实际配置与写入目标一致。"""
+    written = WasmPlugin.model_validate(result)
+    _verify_managed_wasm_plugin(written, labels, namespace, name)
+    if written.spec is None or _comparable_wasm_spec(
+        written.spec
+    ) != _comparable_wasm_spec(expected):
+        raise RuntimeError(
+            f"WasmPlugin {namespace}/{name} did not confirm the requested spec"
+        )
+
+
+class _UnmanagedWasmPluginError(RuntimeError):
+    """拒绝以计费策略覆盖不受服务端管理的网关插件。"""
+
+
+@retry(
+    stop=stop_after_attempt(5),
+    wait=wait_fixed(2),
+    retry=retry_if_not_exception_type(_UnmanagedWasmPluginError),
+)
 async def ensure_wasm_plugin(
     api: ExtensionsHigressIoV1Api,
     name: str,
     namespace: str,
     spec_diff: Callable[[Optional[WasmPluginSpec]], WasmPluginSpec],
     extra_labels: Optional[Dict[str, str]] = None,
+    strict_managed: bool = False,
 ):
     labels = copy.deepcopy(managed_labels)
     if extra_labels:
@@ -1236,12 +1267,16 @@ async def ensure_wasm_plugin(
             current_plugin = None
         else:
             raise
+    if strict_managed and current_plugin is not None:
+        _verify_managed_wasm_plugin(current_plugin, labels, namespace, name)
     current_spec = getattr(current_plugin, 'spec', None)
     expected = spec_diff(copy.deepcopy(current_spec))
     if expected is None:
         # No owner can author this CR's spec (e.g. a capability whose
         # module is unavailable): an absent CR stays absent rather than
         # being created with an empty spec.
+        if strict_managed:
+            raise RuntimeError("Managed WasmPlugin has no expected spec")
         return
     if current_plugin is None:
         wasm_plugin_body = WasmPlugin(
@@ -1252,26 +1287,32 @@ async def ensure_wasm_plugin(
             },
             spec=expected,
         )
-        await api.create_wasmplugin(
+        result = await api.create_wasmplugin(
             namespace=namespace,
             body=wasm_plugin_body,
         )
+        if strict_managed:
+            _verify_wasm_write(result, expected, labels, namespace, name)
         logger.info(f"Created WasmPlugin {name} in namespace {namespace}.")
-    elif match_labels(current_plugin.metadata.get("labels", {}), labels):
-        current_spec = (
-            current_plugin.spec.model_dump(exclude_none=True)
-            if current_plugin.spec
-            else {}
+    else:
+        await _edit_managed_wasm_plugin(
+            api, current_plugin, expected, labels, namespace, name, strict_managed
         )
-        expected_spec = expected.model_dump(exclude_none=True) if expected else {}
-        if current_spec != expected_spec:
-            current_plugin.spec = expected
-            await api.edit_wasmplugin(
-                namespace=namespace,
-                name=name,
-                body=current_plugin,
-            )
-            logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
+
+
+async def _edit_managed_wasm_plugin(
+    api, current, expected, labels, namespace, name, strict
+):
+    """仅在已管理资源的配置有变化时提交更新并确认结果。"""
+    if not match_labels(current.metadata.get("labels", {}), labels):
+        return
+    if _comparable_wasm_spec(current.spec) == _comparable_wasm_spec(expected):
+        return
+    current.spec = expected
+    result = await api.edit_wasmplugin(namespace=namespace, name=name, body=current)
+    if strict:
+        _verify_wasm_write(result, expected, labels, namespace, name)
+    logger.info(f"Updated WasmPlugin {name} in namespace {namespace}.")
 
 
 async def cleanup_model_mapper(
@@ -1294,7 +1335,7 @@ async def cleanup_model_mapper(
                 to_keep_rules.append(rule)
             else:
                 logger.info(
-                    f"Removing rule with ingress {rule.ingress} from model mapper plugin as it is not in expected ingresses."
+                    f"Removing unexpected ingress {rule.ingress} from the model mapper plugin."
                 )
         to_keep_rules.sort(key=lambda r: r.ingress[0] if r.ingress else "")
         current_spec.matchRules = to_keep_rules
@@ -1407,7 +1448,7 @@ async def mirror_from_anchor_ingress(
     except ApiException as e:
         if e.status == 404:
             logger.warning(
-                f"Target ingress {target_ingress_name} not found in namespace {gateway_namespace} for TLS mirroring."
+                f"TLS mirroring source {gateway_namespace}/{target_ingress_name} not found."
             )
             return AnchorIngressSettings()
         else:

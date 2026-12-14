@@ -8,6 +8,7 @@ Exercised directly over a real in-memory sqlite DB with a fake ``ctx``.
 
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import re
 
 import pytest
@@ -15,7 +16,12 @@ import pytest_asyncio
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
-from gpustack.api.exceptions import ConflictException, InvalidException
+from gpustack.api.exceptions import (
+    ConflictException,
+    ForbiddenException,
+    InvalidException,
+)
+from gpustack.api.tenant import TenantContext
 from gpustack.routes import gpu_instances as routes
 from gpustack.schemas.clusters import GpuInstanceOptions, K8sOptions
 from gpustack.schemas.gpu_instances import (
@@ -23,6 +29,7 @@ from gpustack.schemas.gpu_instances import (
     GPUInstanceCreate,
     GPUInstanceEphemeralVolume,
     GPUInstancePersistentVolumeReference,
+    GPUInstancePersistentVolumeTemplate,
     GPUInstancePhase,
     GPUInstancePort,
     GPUInstancePublic,
@@ -37,11 +44,17 @@ from gpustack.schemas.gpu_instance_persistent_volumes import (
     GPUInstancePersistentVolumeSpec,
     GPUInstancePersistentVolumeStatus,
 )
+from gpustack.schemas.gpu_instance_persistent_volume_types import (
+    GPUInstancePersistentVolumeNFS,
+    GPUInstancePersistentVolumeType,
+    GPUInstancePersistentVolumeTypeSpec,
+)
 from gpustack.schemas.gpu_instance_types import (
     GPUInstanceType,
     GPUInstanceTypeSpec,
     GPUInstanceTypeUnitResources,
 )
+from gpustack.schemas.principals import OrgRole, PrincipalType
 from gpustack.server.bus import EventType
 
 NAMESPACE = "gpustack-user-1"
@@ -94,14 +107,22 @@ async def _seed_type(
 
 
 async def _seed(
-    engine, *, phase, spec=None, persistent_volume_id=None, type_snapshot=None
+    engine,
+    *,
+    phase,
+    spec=None,
+    persistent_volume_id=None,
+    type_snapshot=None,
+    owner_principal_id=1,
+    creator_id=None,
 ):
     async with AsyncSession(engine, expire_on_commit=False) as s:
         s.add(
             GPUInstance(
                 id=1,
                 name="gi-1",
-                owner_principal_id=1,
+                owner_principal_id=owner_principal_id,
+                creator_id=creator_id,
                 cluster_id=2,
                 spec=spec or _ephemeral_spec(),
                 status=GPUInstanceStatus(phase=phase, namespace=NAMESPACE),
@@ -402,7 +423,9 @@ async def test_create_without_cluster_id_rejected():
     create_obj = GPUInstanceCreate(name="gi-1", spec=_ephemeral_spec())  # no cluster_id
 
     with pytest.raises(InvalidException):
-        await routes.create_gpu_instance(session=None, ctx=None, create_obj=create_obj)
+        await routes.create_gpu_instance(
+            session=None, ctx=None, create_obj=create_obj, request=None
+        )
 
 
 def _patch_create_preflight(monkeypatch, *, gpu_service):
@@ -413,6 +436,8 @@ def _patch_create_preflight(monkeypatch, *, gpu_service):
     *after* the guard, so patching it to raise proves the guard runs before any
     of the payload is resolved against the cluster.
     """
+    # 桩化计费硬预算守卫，使前置校验测试聚焦在集群用途拦截逻辑上。
+    monkeypatch.setattr(routes.guard, "enforce_resource_request", AsyncMock())
     cluster = SimpleNamespace(
         id=2,
         name="cluster-2",
@@ -446,7 +471,9 @@ async def test_create_on_a_model_service_cluster_rejected(monkeypatch):
     )
 
     with pytest.raises(ConflictException) as excinfo:
-        await routes.create_gpu_instance(session=None, ctx=CTX, create_obj=create_obj)
+        await routes.create_gpu_instance(
+            session=None, ctx=CTX, create_obj=create_obj, request=None
+        )
 
     assert excinfo.value.status_code == 409
     assert "cluster-2" in excinfo.value.message
@@ -463,7 +490,9 @@ async def test_create_on_a_gpu_service_cluster_passes_the_purpose_guard(monkeypa
     )
 
     with pytest.raises(RuntimeError, match="reached the payload validation"):
-        await routes.create_gpu_instance(session=None, ctx=CTX, create_obj=create_obj)
+        await routes.create_gpu_instance(
+            session=None, ctx=CTX, create_obj=create_obj, request=None
+        )
 
 
 @pytest.mark.asyncio
@@ -704,3 +733,125 @@ async def test_types_by_snapshot_batches_a_page_into_one_lookup(engine):
 
     assert list(rows) == ["sha1:a10g"]
     assert rows["sha1:a10g"].name == "a10g"
+
+
+def _tenant_ctx():
+    """构造用于生命周期接口与编辑建卷测试的租户上下文。"""
+    return TenantContext(
+        user=SimpleNamespace(id=1, kind=PrincipalType.USER),
+        is_platform_admin=False,
+        current_principal_id=1,
+        org_role=None,
+        current_is_personal_scope=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("creator_id", [2, None])
+async def test_start_blocked_by_hard_budget_while_stop_and_delete_allowed(
+    monkeypatch, engine, creator_id
+):
+    """超预算时拒绝启动停机实例并保持阶段不变，同时放行停机与删除等减支操作。"""
+    await _seed(
+        engine,
+        phase=GPUInstancePhase.STOPPED,
+        owner_principal_id=10,
+        creator_id=creator_id,
+    )
+    ctx = TenantContext(
+        user=_tenant_ctx().user,
+        is_platform_admin=False,
+        current_principal_id=10,
+        org_role=OrgRole.MEMBER,
+        current_is_personal_scope=False,
+    )
+    enforce = AsyncMock(
+        side_effect=ForbiddenException(
+            message="Billing budget exceeded", is_openai_exception=True
+        )
+    )
+    monkeypatch.setattr(routes.guard, "enforce_resource_request", enforce)
+
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        with pytest.raises(ForbiddenException):
+            await routes.start_gpu_instance(session=s, ctx=ctx, id=1, request=None)
+    assert enforce.await_count == 1
+    assert enforce.await_args.kwargs["owner_principal_id"] == 10
+    assert enforce.await_args.kwargs["actor_user_id"] == creator_id
+    assert enforce.await_args.kwargs["resource_category"] == "cpu_instance"
+    assert (await _row(engine)).status.phase == GPUInstancePhase.STOPPED
+
+    enforce.reset_mock()
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        row = await GPUInstance.one_by_id(s, 1)
+        await row.update(
+            s,
+            source={
+                "status": GPUInstanceStatus(
+                    phase=GPUInstancePhase.READY, namespace=NAMESPACE
+                )
+            },
+        )
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        stopped = await routes.stop_gpu_instance(session=s, ctx=ctx, id=1)
+        assert stopped.status.phase == GPUInstancePhase.STOPPING
+        deleted = await routes.delete_gpu_instance(session=s, ctx=ctx, id=1)
+        assert deleted.status.phase == GPUInstancePhase.DELETING
+    enforce.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_edit_stopped_instance_template_volume_enforces_budget(
+    monkeypatch, engine
+):
+    """编辑停机实例并通过模板自动新建持久卷时，必须校验持久卷硬预算并拒绝超限写入。"""
+    async with engine.begin() as conn:
+        await conn.run_sync(GPUInstancePersistentVolumeType.__table__.create)
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        s.add(
+            GPUInstancePersistentVolumeType(
+                id=1,
+                name="pvt-1",
+                owner_principal_id=1,
+                spec=GPUInstancePersistentVolumeTypeSpec(
+                    nfs=GPUInstancePersistentVolumeNFS(
+                        server="10.0.0.1", share="/exports"
+                    )
+                ),
+            )
+        )
+        await s.commit()
+    await _seed(engine, phase=GPUInstancePhase.STOPPED)
+    enforce = AsyncMock(
+        side_effect=ForbiddenException(
+            message="Billing budget exceeded", is_openai_exception=True
+        )
+    )
+    monkeypatch.setattr(routes.guard, "enforce_resource_request", enforce)
+    new_spec = GPUInstanceSpec(
+        type_="gpu",
+        image="busybox",
+        volume=GPUInstanceVolume(
+            persistent_template=GPUInstancePersistentVolumeTemplate(
+                name="pv-new",
+                spec=GPUInstancePersistentVolumeSpec(type_="pvt-1"),
+            )
+        ),
+    )
+
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        with pytest.raises(ForbiddenException):
+            await routes.update_gpu_instance(
+                session=s,
+                ctx=_tenant_ctx(),
+                id=1,
+                update_obj=GPUInstanceUpdate(spec=new_spec),
+                request=None,
+            )
+    assert enforce.await_args.kwargs["resource_category"] == "persistent_volume"
+    assert enforce.await_args.kwargs["owner_principal_id"] == 1
+    async with AsyncSession(engine, expire_on_commit=False) as s:
+        created_pv = await GPUInstancePersistentVolume.first_by_fields(
+            s, {"owner_principal_id": 1, "name": "pv-new"}
+        )
+    assert created_pv is None

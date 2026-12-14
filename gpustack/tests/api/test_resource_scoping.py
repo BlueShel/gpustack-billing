@@ -332,6 +332,12 @@ async def test_gpu_instance_create_allows_granted_cluster(monkeypatch):
     monkeypatch.setattr(
         gpu_instances_route, "_validate_create_obj", AsyncMock(return_value=None)
     )
+    # 桩化计费硬预算守卫，使租户集群可见性测试不依赖真实数据库会话。
+    monkeypatch.setattr(
+        gpu_instances_route.guard,
+        "enforce_resource_request",
+        AsyncMock(return_value=None),
+    )
     # The create flow stamps the resolved instance-type snapshot onto the
     # instance; resolution is covered elsewhere, so stub it out here.
     monkeypatch.setattr(

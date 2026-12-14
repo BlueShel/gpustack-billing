@@ -283,6 +283,7 @@ def ext_auth_default_config(
     registry: McpBridgeRegistry,
     keys: Optional[Dict[str, Any]] = None,
     refs: Optional[Dict[str, Any]] = None,
+    fail_closed: bool = False,
 ) -> Dict[str, Any]:
     override = ext_auth_override(cfg)
     return {
@@ -325,6 +326,9 @@ def ext_auth_default_config(
                     {"exact": "x-higress-llm-model"},
                     {"exact": "x-api-key"},
                     {"exact": "cookie"},
+                    # 透传会话级组织上下文请求头，确保无密钥代理请求也能按所选组织鉴权与计费。
+                    {"exact": "x-organization-id"},
+                    {"exact": "x-request-id"},
                     # The plugin forwards this one anyway, but the server's own
                     # marker branch is still what carries a non-PUBLIC fallback
                     # trip: on that pass ``Authorization`` has been replaced by
@@ -423,7 +427,10 @@ def ext_auth_default_config(
         # would normally refuse -- bounded by how long the server is down.
         #
         # PUBLIC routes never reach this: they do not call the server at all.
-        "failure_mode_allow_authenticated": override.failure_mode_allow_authenticated,
+        # 存在生效硬预算时强制关闭故障放行，避免服务端不可达期间绕过预算拦截。
+        "failure_mode_allow_authenticated": (
+            False if fail_closed else override.failure_mode_allow_authenticated
+        ),
     }
 
 
@@ -433,6 +440,7 @@ def ext_auth_spec(
     keys: Optional[Dict[str, Any]] = None,
     refs: Optional[Dict[str, Any]] = None,
     route_rules: Optional[List[Tuple[List[str], str]]] = None,
+    fail_closed: bool = False,
 ) -> WasmPluginSpec:
     return WasmPluginSpec(
         defaultConfig=ext_auth_default_config(
@@ -440,6 +448,7 @@ def ext_auth_spec(
             registry=registry,
             keys=keys,
             refs=refs,
+            fail_closed=fail_closed,
         ),
         matchRules=route_match_rules(route_rules),
         defaultConfigDisable=False,
@@ -460,7 +469,8 @@ def ext_auth_spec(
         # Worth revisiting only alongside a guarantee that the module is always
         # loadable, which is a property of how it is distributed rather than of
         # this field.
-        failStrategy="FAIL_OPEN",
+        # 存在生效硬预算时切换为 FAIL_CLOSE，防止模块加载失败造成鉴权旁路。
+        failStrategy="FAIL_CLOSE" if fail_closed else "FAIL_OPEN",
         phase="AUTHN",
         priority=360,
         **ext_auth_module_source(cfg),
@@ -565,19 +575,33 @@ def ext_auth_init_spec_diff(
     degrades -- authentication still happens locally from the same entries, and
     a PUBLIC route never consults the flag.
     """
-    if current_spec is None:
-        return expected_spec
-    keys, refs, policy_rules = _database_owned_parts(current_spec)
     default_config = dict(expected_spec.defaultConfig or {})
-    local_auth = dict(default_config.get("local_auth") or {})
-    local_auth["keys"] = _without_unrestricted(keys)
-    local_auth["refs"] = _without_unrestricted(refs)
-    default_config["local_auth"] = local_auth
+    # 启动期尚未确认最新硬预算配置，强制模块与鉴权双层 FAIL_CLOSE 并剥离 PUBLIC 规则与免检标记。
+    default_config["failure_mode_allow_authenticated"] = False
+    current_config = (current_spec.defaultConfig or {}) if current_spec else {}
+    if "billing_sync_generation" in current_config:
+        default_config["billing_sync_generation"] = current_config[
+            "billing_sync_generation"
+        ]
+    source = current_spec if current_spec is not None else expected_spec
+    keys, refs, policy_rules = _database_owned_parts(source)
+    if current_spec is not None or "local_auth" in default_config:
+        local_auth = dict(default_config.get("local_auth") or {})
+        local_auth["keys"] = _without_unrestricted(keys)
+        local_auth["refs"] = _without_unrestricted(refs)
+        default_config["local_auth"] = local_auth
+    non_public_rules = [
+        rule for rule in policy_rules if _rule_access_policy(rule) != "public"
+    ]
     return expected_spec.model_copy(
         # ``or None`` for the same reason :func:`route_match_rules` ends that
         # way: an empty array here is what a store that omits one turns into a
         # permanent difference.
-        update={"defaultConfig": default_config, "matchRules": policy_rules or None}
+        update={
+            "defaultConfig": default_config,
+            "failStrategy": "FAIL_CLOSE",
+            "matchRules": non_public_rules or None,
+        }
     )
 
 
@@ -588,6 +612,7 @@ def ext_auth_reconcile_spec_diff(
     route_rules: List[Tuple[List[str], str]],
     cfg: Config,
     registry: McpBridgeRegistry,
+    fail_closed: bool = False,
 ) -> WasmPluginSpec:
     """Reconciler diff: replace the database-owned parts, keep the base.
 
@@ -625,6 +650,7 @@ def ext_auth_reconcile_spec_diff(
             keys=keys,
             refs=refs,
             route_rules=route_rules,
+            fail_closed=fail_closed,
         )
     default_config = dict(current_spec.defaultConfig or {})
     # Anything unrecognizable is treated as absent, as in _database_owned_parts:
@@ -641,6 +667,14 @@ def ext_auth_reconcile_spec_diff(
     # policy rules for routes the plugin then ignores entirely. Deriving it
     # from cfg makes writing it here idempotent.
     default_config["route_match_regexes"] = route_match_regexes(cfg)
+    # 按当前是否存在激活硬预算动态切换 fail-closed 与配置默认值。
+    default_config["failure_mode_allow_authenticated"] = (
+        False
+        if fail_closed
+        else ext_auth_override(cfg).failure_mode_allow_authenticated
+    )
     current_spec.defaultConfig = default_config
     current_spec.matchRules = route_match_rules(route_rules)
+    # 存在生效硬预算时同步强制模块 FAIL_CLOSE，否则恢复 FAIL_OPEN。
+    current_spec.failStrategy = "FAIL_CLOSE" if fail_closed else "FAIL_OPEN"
     return current_spec

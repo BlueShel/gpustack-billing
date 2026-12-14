@@ -43,18 +43,24 @@ spending the entry budget.
 """
 
 import asyncio
+import json
 import logging
+import os
+
+import httpx
 from datetime import datetime, timezone
 from functools import partial
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 
+from fastapi import HTTPException
 from kubernetes_asyncio import client as k8s_client
-from sqlalchemy import or_
+from sqlalchemy import or_, update
 from sqlmodel import select
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
-from gpustack.config.config import Config
+from gpustack.billing.schemas import BillingBudget, BillingSettings
+from gpustack.config.config import Config, get_global_config
 from gpustack.gateway import get_async_k8s_config, get_gpustack_higress_registry
 from gpustack.gateway.client.extensions_higress_io_v1_api import (
     ExtensionsHigressIoV1Api,
@@ -70,10 +76,329 @@ from gpustack.schemas.config import GatewayModeEnum
 from gpustack.schemas.model_routes import AccessPolicyEnum, ModelRoute
 from gpustack.schemas.principals import Principal, PrincipalType
 from gpustack.security import gateway_digest, is_legacy_token_access_key
-from gpustack.server.bus import EventType, event_field
+from gpustack.server.bus import Event, EventType, event_bus, event_field
 from gpustack.server.db import async_session
 
 logger = logging.getLogger(__name__)
+
+_BUDGET_CHANGE_TOPIC = "gateway_auth_budget"
+_active_reconciler: Optional["GatewayAuthReconciler"] = None
+
+
+_billing_permanent_gate: bool = False
+_ENVOY_VERIFY_POLL = 0.2
+_ENVOY_VERIFY_TIMEOUT = 8.0
+
+
+def enable_billing_permanent_gate(enabled: bool = True) -> None:
+    """计费启用期间强制网关请求经过服务端准入。"""
+    global _billing_permanent_gate
+    _billing_permanent_gate = enabled
+
+
+def _envoy_admin_urls(cfg) -> tuple[str, ...]:
+    """读取承载推理流量的 Envoy 管理端点。"""
+    configured = os.environ.get("GPUSTACK_BILLING_ENVOY_ADMIN_URLS")
+    if configured is not None:
+        return tuple(
+            dict.fromkeys(url.strip() for url in configured.split(",") if url.strip())
+        )
+    if getattr(cfg, "gateway_mode", None) == GatewayModeEnum.embedded:
+        return ("http://127.0.0.1:15000",)
+    return ()
+
+
+def _listener_http_chains(listener):
+    """列出活跃监听器普通链与默认链上的 HTTP 过滤器组。"""
+    chains = list(listener.get("filter_chains", ()))
+    if listener.get("default_filter_chain") is not None:
+        chains.append(listener["default_filter_chain"])
+    for chain in chains:
+        for network_filter in chain.get("filters", ()):
+            config = network_filter.get("typed_config", {})
+            if "http_filters" in config:
+                yield config["http_filters"]
+
+
+def _active_http_chains(configs):
+    """遍历所有活跃监听器上处理 HTTP 流量的链。"""
+    for config in configs:
+        for listener in config.get("dynamic_listeners", ()):
+            active = listener.get("active_state", {}).get("listener", {})
+            yield from _listener_http_chains(active)
+
+
+def _has_filter_bypass_override(node, filter_name=None):
+    """检查指定过滤器的路由覆盖或已选中配置是否允许跳过鉴权。"""
+    if isinstance(node, list):
+        return any(_has_filter_bypass_override(item, filter_name) for item in node)
+    if not isinstance(node, dict):
+        return False
+    if filter_name is None:
+        if node.get("disabled") is True or node.get("access_policy") == "public":
+            return True
+    elif any(
+        _has_filter_bypass_override(node.get(key, {}).get(filter_name))
+        for key in ("typed_per_filter_config", "per_filter_config")
+    ):
+        return True
+    return any(
+        _has_filter_bypass_override(value, filter_name) for value in node.values()
+    )
+
+
+def _wasm_confirms_ext_auth(wasm, required_gen, fail_closed, expect_no_unrestricted):
+    """核对已生效的 WebAssembly 认证策略和代际。"""
+    default = json.loads(wasm["configuration"]["value"])
+    if int(default.get("billing_sync_generation") or 0) < required_gen:
+        return False
+    if fail_closed and (
+        wasm.get("fail_open") is True
+        or default.get("failure_mode_allow_authenticated") is not False
+        or _has_filter_bypass_override(default.get("_rules_") or [])
+    ):
+        return False
+    local = default.get("local_auth") or {}
+    return not expect_no_unrestricted or not any(
+        entry.get("unrestricted")
+        for kind in ("keys", "refs")
+        for entry in (local.get(kind) or {}).values()
+    )
+
+
+def _configs_for_active_filter(configs, filter_name):
+    """取得活跃过滤器的内联配置或动态扩展配置。"""
+    ecds = [
+        extension["ecds_filter"]
+        for config in configs
+        for extension in config.get("ecds_filters", ())
+        if extension.get("ecds_filter", {}).get("name") == filter_name
+    ]
+    for chain in _active_http_chains(configs):
+        enabled = [
+            item
+            for item in chain
+            if item.get("name") == filter_name and item.get("disabled") is not True
+        ]
+        if not enabled:
+            raise ValueError("Active HTTP chain has no enabled ext-auth filter")
+        for item in enabled:
+            yield from _loaded_wasm_configs(item, ecds)
+
+
+def _loaded_wasm_configs(item, ecds):
+    """解析已加载的内联或动态 WebAssembly 配置。"""
+    if "typed_config" in item:
+        yield item["typed_config"]["config"]
+    elif ecds:
+        for extension in ecds:
+            yield extension["typed_config"]["config"]
+    else:
+        raise ValueError("Active ext-auth filter has no loaded configuration")
+
+
+def _config_dump_confirms_ext_auth(
+    dump, *, filter_name, required_gen, fail_closed, expect_no_unrestricted
+) -> bool:
+    """仅接受活跃监听器上已加载且符合要求的认证配置。"""
+    try:
+        configs = dump["configs"]
+        wasm_configs = list(_configs_for_active_filter(configs, filter_name))
+        return (
+            bool(wasm_configs)
+            and all(
+                _wasm_confirms_ext_auth(
+                    wasm, required_gen, fail_closed, expect_no_unrestricted
+                )
+                for wasm in wasm_configs
+            )
+            and (
+                not fail_closed or not _has_filter_bypass_override(configs, filter_name)
+            )
+        )
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+async def _envoy_confirms(client, url, **expected):
+    """访问单一副本，暂时无法读取配置时等待下一轮。"""
+    try:
+        response = await client.get(f"{url.rstrip('/')}/config_dump")
+        response.raise_for_status()
+        return _config_dump_confirms_ext_auth(response.json(), **expected)
+    except (httpx.HTTPError, ValueError):
+        return False
+
+
+async def _verify_envoy_dataplane(
+    cfg, required_gen, *, fail_closed, expect_no_unrestricted
+):
+    """在同一轮确认所有 Envoy 副本均已应用认证策略。"""
+    urls = _envoy_admin_urls(cfg)
+    if not urls:
+        raise RuntimeError(
+            "Envoy admin endpoints are required to confirm billing policy"
+        )
+    try:
+        async with asyncio.timeout(_ENVOY_VERIFY_TIMEOUT):
+            async with httpx.AsyncClient(trust_env=False, timeout=3.0) as client:
+                while True:
+                    checks = await asyncio.gather(
+                        *(
+                            _envoy_confirms(
+                                client,
+                                url,
+                                filter_name=f"{cfg.gateway_namespace}.{ext_auth_resource_name}",
+                                required_gen=required_gen,
+                                fail_closed=fail_closed,
+                                expect_no_unrestricted=expect_no_unrestricted,
+                            )
+                            for url in urls
+                        )
+                    )
+                    if all(checks):
+                        return
+                    await asyncio.sleep(_ENVOY_VERIFY_POLL)
+    except TimeoutError as exc:
+        raise RuntimeError("Envoy replicas did not confirm billing policy") from exc
+
+
+async def notify_gateway_budget_change() -> None:
+    """在预算写入提交后通知负责同步网关配置的服务实例。"""
+    await event_bus.publish(
+        _BUDGET_CHANGE_TOPIC, Event(type=EventType.UPDATED, data=None)
+    )
+
+
+async def _gateway_generations(session) -> Tuple[int, int, int]:
+    """读取当前数据库所需和已确认的网关配置代际。"""
+    row = (
+        await session.exec(
+            select(
+                BillingSettings.gateway_sync_required_gen,
+                BillingSettings.gateway_sync_applied_gen,
+                BillingSettings.gateway_activation_gate_gen,
+            ).where(BillingSettings.id == 1)
+        )
+    ).one()
+    return tuple(row)
+
+
+async def _confirm_gateway_generation(session, required_gen: int) -> None:
+    """仅在配置已确认后单调推进数据库回执。"""
+    await session.exec(
+        update(BillingSettings)
+        .where(
+            BillingSettings.id == 1,
+            BillingSettings.gateway_sync_applied_gen < required_gen,
+        )
+        .values(gateway_sync_applied_gen=required_gen)
+    )
+    await session.commit()
+
+
+async def _wait_gateway_generation(session, required_gen: int) -> None:
+    """在独立的短读事务中轮询 Leader 的网关写入回执。"""
+    while True:
+        _, applied, _ = await _gateway_generations(session)
+        await session.rollback()
+        if applied >= required_gen:
+            return
+        await asyncio.sleep(0.1)
+
+
+def billing_gateway_enabled() -> bool:
+    """判断当前进程是否使用已启用的推理网关。"""
+    reconciler = _active_reconciler
+    mode = getattr(get_global_config(), "gateway_mode", None)
+    return (reconciler is not None and not reconciler._disabled) or mode not in (
+        None,
+        GatewayModeEnum.disabled,
+    )
+
+
+async def sync_gateway_auth_now(
+    session, required_gen: int, timeout: float = 10.0
+) -> None:
+    """等待本地或远端协调器确认硬预算代际，关闭网关时直接确认。"""
+    reconciler = _active_reconciler
+    cfg = get_global_config()
+    mode = getattr(cfg, "gateway_mode", None)
+    try:
+        async with asyncio.timeout(timeout):
+            if reconciler is not None and not reconciler._disabled:
+                await reconciler.reconcile()
+            elif mode in (None, GatewayModeEnum.disabled):
+                await _confirm_gateway_generation(session, required_gen)
+                return
+            else:
+                await notify_gateway_budget_change()
+            await _wait_gateway_generation(session, required_gen)
+    except Exception as exc:
+        await session.rollback()
+        raise HTTPException(
+            503, "Failed to synchronize hard budget policy to gateway"
+        ) from exc
+
+
+def _reconcile_gateway_generation(current_spec, *, required_gen, **kwargs):
+    """将数据库代际写入网关，并禁止旧 Leader 覆盖更新配置。"""
+    config = (current_spec.defaultConfig or {}) if current_spec else {}
+    if config.get("billing_sync_generation", 0) > required_gen:
+        raise RuntimeError(
+            "Gateway configuration already has a newer billing generation"
+        )
+    expected = ext_auth_reconcile_spec_diff(current_spec, **kwargs)
+    if required_gen:
+        expected.defaultConfig["billing_sync_generation"] = required_gen
+    return expected
+
+
+async def _active_hard_budget_scopes(
+    session: AsyncSession,
+) -> List[Tuple[str, Optional[int]]]:
+    """查询当前所有启用的硬预算作用域。"""
+    statement = select(BillingBudget.scope_type, BillingBudget.scope_id).where(
+        BillingBudget.enabled.is_(True), BillingBudget.hard_limit_enabled.is_(True)
+    )
+    return list((await session.exec(statement)).all())
+
+
+def _has_global_hard_budget(
+    budget_scopes: Collection[Tuple[str, Optional[int]]],
+) -> bool:
+    """判断是否存在平台级或项目级硬预算以回收全量密钥的本地免检标记。"""
+    return any(scope_type in {"platform", "project"} for scope_type, _ in budget_scopes)
+
+
+def _build_local_auth_entry(
+    expires_at: Optional[datetime],
+    scope: Any,
+    allowed_model_names: Any,
+    principal_kind: PrincipalType,
+    *,
+    budget_scopes: Set[Tuple[str, Optional[int]]],
+    globally_budgeted: bool,
+    key_id: int,
+    user_id: int,
+    owner_principal_id: Optional[int],
+) -> Dict[str, Any]:
+    """构建单条网关本地认证表项，并在命中硬预算时省略 unrestricted 标记。"""
+    entry: Dict[str, Any] = {}
+    if expires_at is not None:
+        entry["exp"] = int(expires_at.timestamp())
+    budgeted = globally_budgeted or not budget_scopes.isdisjoint(
+        (
+            ("api_key", key_id),
+            ("user", user_id),
+            ("organization", owner_principal_id or user_id),
+        )
+    )
+    if not budgeted and gateway_key_unrestricted(
+        scope, allowed_model_names, principal_kind
+    ):
+        entry["unrestricted"] = True
+    return entry
 
 
 # Rendered sizes, measured against a real CR rather than estimated: a key entry
@@ -291,7 +616,10 @@ def gateway_key_unrestricted(
 
 
 async def build_local_auth_tables(
-    session: AsyncSession, max_entries: Optional[int] = None
+    session: AsyncSession,
+    max_entries: Optional[int] = None,
+    *,
+    hard_budget_scopes: Collection[Tuple[str, Optional[int]]] = (),
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """``(keys, refs)`` -- every key the server would authenticate, split by
     whether the gateway can verify it on its own.
@@ -381,6 +709,7 @@ async def build_local_auth_tables(
             ApiKey.scope,
             ApiKey.allowed_model_names,
             Principal.kind,
+            ApiKey.owner_principal_id,
         )
         .join(Principal, Principal.id == ApiKey.user_id)
         .where(
@@ -416,6 +745,8 @@ async def build_local_auth_tables(
         statement = statement.limit(max_entries + 1)
     rows = (await session.exec(statement)).all()
 
+    budget_scopes = set(hard_budget_scopes)
+    globally_budgeted = _has_global_hard_budget(budget_scopes)
     keys: Dict[str, Any] = {}
     refs: Dict[str, Any] = {}
     dropped = False
@@ -429,6 +760,7 @@ async def build_local_auth_tables(
         scope,
         allowed_model_names,
         principal_kind,
+        owner_principal_id,
     ) in rows:
         publishable = gateway_digest_publishable(is_custom, digest)
         if not publishable and not gateway_ref_eligible(is_custom):
@@ -452,14 +784,21 @@ async def build_local_auth_tables(
         # that immediate instead of waiting one out. Unix seconds rather than
         # RFC 3339, so the plugin compares against proxy-wasm's integer clock
         # instead of parsing timestamps.
-        entry: Dict[str, Any] = {}
-        if expires_at is not None:
-            entry["exp"] = int(expires_at.timestamp())
+        #
         # Emitted only when true, never as ``false``. Absent already means
         # false to the plugin, so writing the negative case would spend ~20
         # bytes of the shared budget per entry to say what silence says.
-        if gateway_key_unrestricted(scope, allowed_model_names, principal_kind):
-            entry["unrestricted"] = True
+        entry = _build_local_auth_entry(
+            expires_at,
+            scope,
+            allowed_model_names,
+            principal_kind,
+            budget_scopes=budget_scopes,
+            globally_budgeted=globally_budgeted,
+            key_id=key_id,
+            user_id=user_id,
+            owner_principal_id=owner_principal_id,
+        )
         if publishable:
             gateway_digest_value = gateway_digest(digest)
             if gateway_digest_value is None:
@@ -596,6 +935,7 @@ class GatewayAuthReconciler:
         self._interval = envs.GATEWAY_AUTH_RECONCILE_INTERVAL_SECONDS
         self._budget = envs.GATEWAY_AUTH_MAX_CR_BYTES
         self._flush_now = asyncio.Event()
+        self._reconcile_lock = asyncio.Lock()
         self._extensions_api: Optional[ExtensionsHigressIoV1Api] = None
         self._registry: Optional[McpBridgeRegistry] = None
         # The policy each skippable route had as of the last successfully
@@ -630,7 +970,7 @@ class GatewayAuthReconciler:
         # and serializing them again to fingerprint them would cost more than
         # the comparison saves.
         self._applied_state: Optional[
-            Tuple[Dict[str, Any], Dict[str, Any], List[Tuple[int, str]]]
+            Tuple[Dict[str, Any], Dict[str, Any], List[Tuple[int, str]], bool]
         ] = None
 
     async def start(self):
@@ -646,18 +986,40 @@ class GatewayAuthReconciler:
         # Reconcile once up front instead of waiting out an interval: a server
         # that just restarted may be the one that missed the deletion.
         self._flush_now.set()
-        await asyncio.gather(
-            self._watch(ApiKey, "api_key"),
-            # Principals are an input too, not just an owner: deactivating one,
-            # or deleting it outside the ORM's cascade, takes its keys out of
-            # the tables. Without this watch that tightening would wait out the
-            # periodic pass, which is the one direction that must not wait.
-            self._watch(Principal, "principal"),
-            self._watch(
-                ModelRoute, "model_route", relevant=self._model_route_may_change_rules
-            ),
-            self._flush_loop(),
+        global _active_reconciler
+        # 仅在协调器运行期注册活跃引用，供硬预算变更时同步确认网关 CR 写入。
+        _active_reconciler = self
+        try:
+            await asyncio.gather(
+                self._watch(ApiKey, "api_key"),
+                # Principals are an input too, not just an owner: deactivating one,
+                # or deleting it outside the ORM's cascade, takes its keys out of
+                # the tables. Without this watch that tightening would wait out the
+                # periodic pass, which is the one direction that must not wait.
+                self._watch(Principal, "principal"),
+                self._watch(
+                    ModelRoute,
+                    "model_route",
+                    relevant=self._model_route_may_change_rules,
+                ),
+                self._watch_budget_changes(),
+                self._flush_loop(),
+            )
+        finally:
+            if _active_reconciler is self:
+                _active_reconciler = None
+
+    async def _watch_budget_changes(self) -> None:
+        """监听硬预算变更事件并立即触发网关认证规则刷新。"""
+        subscriber = event_bus.subscribe(
+            _BUDGET_CHANGE_TOPIC, source="gateway_auth_reconciler.billing_budget"
         )
+        try:
+            while True:
+                await subscriber.receive()
+                self._flush_now.set()
+        finally:
+            event_bus.unsubscribe(_BUDGET_CHANGE_TOPIC, subscriber)
 
     def _model_route_may_change_rules(self, event) -> bool:
         """Whether this route event could change the rules array.
@@ -788,18 +1150,45 @@ class GatewayAuthReconciler:
                 logger.exception(f"Failed to reconcile gateway auth config: {e}")
 
     async def reconcile(self):
+        """加锁串行执行一次全量网关认证与硬预算规则同步。"""
+        lock = getattr(self, "_reconcile_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._reconcile_lock = lock
+        async with lock:
+            await self._reconcile_once()
+
+    async def _reconcile_once(self):
         async with async_session() as session:
             # Three claims on one budget, served in the order
             # :func:`split_cr_budget` explains: PUBLIC rules, key entries, then
             # AUTHED rules from whatever is left. The query returns them
             # PUBLIC-first, so the split is a partition, not a re-sort.
+            required_gen, applied_gen, gate_gen = await _gateway_generations(session)
+            pending = applied_gen < required_gen
+            hard_budget_scopes = await _active_hard_budget_scopes(session)
+            gated = bool(gate_gen)
+            permanent_gate = _billing_permanent_gate
+            fail_closed = permanent_gate or pending or gated or bool(hard_budget_scopes)
+            effective_hard_scopes = (
+                (("platform", None),)
+                if (permanent_gate or gated)
+                else hard_budget_scopes
+            )
             skippable = await build_skippable_routes(session)
             public_routes = [
                 r for r in skippable if r[1] == AccessPolicyEnum.PUBLIC.value
             ]
             authed_routes = skippable[len(public_routes) :]
+            # 公开规则会为匿名请求和已认证请求跳过服务端授权。
+            if fail_closed:
+                public_routes = []
             public_kept, max_entries = split_cr_budget(self._budget, len(public_routes))
-            keys, refs = await build_local_auth_tables(session, max_entries=max_entries)
+            keys, refs = await build_local_auth_tables(
+                session,
+                max_entries=max_entries,
+                hard_budget_scopes=effective_hard_scopes,
+            )
         # Against the entries actually published, not the cap: a deployment
         # with fewer keys than the cap spends the remainder on AUTHED rules
         # rather than reserving it for keys that do not exist.
@@ -826,8 +1215,10 @@ class GatewayAuthReconciler:
             api=self._extensions_api,
             name=ext_auth_resource_name,
             namespace=self._config.gateway_namespace,
+            strict_managed=True,
             spec_diff=partial(
-                ext_auth_reconcile_spec_diff,
+                _reconcile_gateway_generation,
+                required_gen=required_gen,
                 keys=keys,
                 refs=refs,
                 route_rules=rule_ingresses,
@@ -836,8 +1227,22 @@ class GatewayAuthReconciler:
                 # to be passed in: this module can import the gateway package,
                 # ext_auth cannot import back into it.
                 registry=self._registry,
+                fail_closed=fail_closed,
             ),
         )
+        if pending:
+            await _verify_envoy_dataplane(
+                self._config,
+                required_gen,
+                fail_closed=fail_closed,
+                expect_no_unrestricted=bool(
+                    permanent_gate
+                    or gated
+                    or _has_global_hard_budget(effective_hard_scopes)
+                ),
+            )
+            async with async_session() as session:
+                await _confirm_gateway_generation(session, required_gen)
         # After the apply, never before: the event filter reads this as "what
         # the CR holds". A failed write leaves the old rules in place, and
         # recording the new set anyway would make the filter discard the very
@@ -849,7 +1254,8 @@ class GatewayAuthReconciler:
         # it looks identical whether the CR was rewritten or diffed away. This
         # way its presence *is* the signal. Liveness, when it is the question,
         # comes from the exception logs in the flush loop and the watches.
-        if (keys, refs, routes) != self._applied_state:
+        state = (keys, refs, routes, fail_closed)
+        if state != self._applied_state:
             public = sum(
                 1 for _, policy in routes if policy == AccessPolicyEnum.PUBLIC.value
             )
@@ -858,7 +1264,7 @@ class GatewayAuthReconciler:
                 f"{len(refs)} refs, {len(routes)} skippable routes "
                 f"({public} public)."
             )
-        self._applied_state = (keys, refs, routes)
+        self._applied_state = state
         # Every skippable route, not just the ones that fit -- see the field's
         # own comment for why the budget must not narrow this.
         self._applied_route_policies = dict(skippable)

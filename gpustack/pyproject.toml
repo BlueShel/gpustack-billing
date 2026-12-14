@@ -112,6 +112,9 @@ docs = [
     "jieba==0.42.1",
 ]
 
+[project.entry-points."gpustack.plugins"]
+billing = "gpustack.billing.plugin:BillingPlugin"
+
 [project.scripts]
 gpustack = "gpustack.main:main"
 

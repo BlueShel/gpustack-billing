@@ -4,11 +4,17 @@ import time
 from datetime import date, datetime, timezone, tzinfo
 from typing import Dict, List, Optional, Set, Tuple
 
-from pydantic import BaseModel
+from pydantic import BaseModel, PrivateAttr
 from sqlmodel import or_
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from gpustack import envs
+from gpustack.api.tenant import _resolve_effective_org_role
+from gpustack.billing.org_grants import (
+    has_authorized_org_grant,
+    has_persisted_org_grant,
+    parse_strict_org_id,
+)
 from gpustack.schemas.api_keys import ApiKey
 from gpustack.schemas.clusters import Cluster
 from gpustack.schemas.model_provider import ModelProvider
@@ -92,6 +98,7 @@ class ModelUsageMetrics(BaseModel):
     user_id: Optional[int] = None
     model_id: Optional[int] = None
     model_route_id: Optional[int] = None
+    model_route_name: Optional[str] = None
     # Captured at request time by middleware (request.state.model.cluster_id).
     # Carried on the metric so the historical cluster id survives even if the
     # model is deleted between request and flush.
@@ -107,6 +114,7 @@ class ModelUsageMetrics(BaseModel):
     # Tenant identifier sourced from the gateway's X-Organization-Id header
     # (configurable via the token-usage plugin's ``organizationIDHeader``).
     organization_id: Optional[str] = None
+    _verified_consumer_org_id: Optional[int] = PrivateAttr(default=None)
 
 
 # Width of the two reported-id columns, which ``AutoString`` renders as
@@ -218,6 +226,17 @@ def _resolve_metric_datetime(
     return bucket_date, dt
 
 
+def _unverified_org_request_id(metric):
+    """阻止尚未验证的组织用量借用另一请求的回执。"""
+    if (
+        not metric.access_key
+        and metric.organization_id
+        and metric._verified_consumer_org_id is None
+    ):
+        return metric.request_id
+    return None
+
+
 def _make_buffer_key(metric: ModelUsageMetrics) -> str:
     # Include the completion-anchored date so streams that cross midnight
     # accumulate into the correct billing-period rollup instead of being
@@ -237,7 +256,10 @@ def _make_buffer_key(metric: ModelUsageMetrics) -> str:
             metric.user_id,
             metric.access_key,
             metric.organization_id,
+            metric._verified_consumer_org_id,
+            _unverified_org_request_id(metric),
             metric.model_route_id,
+            metric.model_route_name,
             operation,
             metric_date.isoformat(),
         ]
@@ -283,6 +305,7 @@ def _resolve_usage_tokens(
 
 
 async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
+    metrics = await _with_verified_metric_orgs(metrics)
     async with gateway_buffers_lock:
         # Product invariant: every inference request resolves to a route
         # (the gateway can't dispatch otherwise). A NULL model_route_id
@@ -292,19 +315,11 @@ async def accumulate_gateway_metrics(metrics: List[ModelUsageMetrics]):
         # gateway doesn't flood logs.
         missing_route_id_count = 0
         missing_route_id_sample: Optional[ModelUsageMetrics] = None
-        for incoming in metrics:
-            if incoming.model_route_id is None:
+        for metric in metrics:
+            if metric.model_route_id is None:
                 missing_route_id_count += 1
                 if missing_route_id_sample is None:
-                    missing_route_id_sample = incoming
-            # Take ownership before any in-place work:
-            #   * ``_estimate_partial_usage`` mutates token fields directly.
-            #   * The rollup buffer's ``+=`` mutates the stored entry, which
-            #     would also mutate the caller's instance (and bleed into the
-            #     details audit row) if we shared references.
-            # One copy at the top + one for details keeps both buffers, the
-            # caller, and the audit trail isolated from one another.
-            metric = incoming.model_copy()
+                    missing_route_id_sample = metric
             # Backfill estimated tokens before either buffer sees the metric:
             # the rollup buffer aggregates by += and would otherwise lose the
             # per-row byte/chunk context needed for estimation later on.
@@ -500,13 +515,25 @@ def _validate_usage_metric(
             return False
         if metric.model not in {m.name for m in provider.models}:
             logger.debug(
-                f"Model name {metric.model} not found for provider ID {metric.provider_id} in database."
+                f"Model name {metric.model} not found for provider ID "
+                f"{metric.provider_id} in database."
             )
             return False
     if metric.user_id is not None and metric.user_id not in user_ids:
         logger.debug(f"User ID {metric.user_id} not found in database.")
         return False
     return True
+
+
+def _usage_provider_snapshot(provider):
+    """为没有本地模型的供应商请求保留供应主体快照。"""
+    provider_type = getattr(getattr(provider, "config", None), "type", None)
+    return {
+        "provider_id": provider.id,
+        "provider_name": provider.name,
+        "provider_type": getattr(provider_type, "value", provider_type),
+        "owner_principal_id": getattr(provider, "owner_principal_id", None),
+    }
 
 
 def _build_metric_snapshot(
@@ -518,6 +545,7 @@ def _build_metric_snapshot(
     cluster_names_by_id: Dict[int, str],
     route_name_by_id: Dict[int, str],
     route_owner_by_id: Dict[int, int],
+    verified_consumer_id: Optional[int] = None,
 ) -> dict:
     user = user_by_id.get(metric.user_id)
     api_key = api_key_by_access_key.get(metric.access_key)
@@ -527,9 +555,7 @@ def _build_metric_snapshot(
     # the route was deleted between dispatch and flush. The id is always
     # preserved verbatim so audit/breakdown can still attribute the row.
     model_route_id = metric.model_route_id
-    model_route_name = (
-        route_name_by_id.get(model_route_id) if model_route_id is not None else None
-    )
+    model_route_name = metric.model_route_name or route_name_by_id.get(model_route_id)
     if model is None:
         snapshot = {
             "model_id": metric.model_id,
@@ -537,22 +563,7 @@ def _build_metric_snapshot(
             "cluster_name": None,
         }
         if provider is not None:
-            provider_type = getattr(getattr(provider, "config", None), "type", None)
-            if provider_type is not None and hasattr(provider_type, "value"):
-                provider_type = provider_type.value
-            snapshot.update(
-                {
-                    "provider_id": provider.id,
-                    "provider_name": provider.name,
-                    "provider_type": provider_type,
-                    # MaaS provider targets have no local Model row, so the
-                    # tenant scope can't be sourced from model.owner_principal_id.
-                    # The provider always belongs to one Org (non-NULL owner),
-                    # so it is the authoritative owner for this usage row —
-                    # mirroring the model-path's model.owner_principal_id.
-                    "owner_principal_id": getattr(provider, "owner_principal_id", None),
-                }
-            )
+            snapshot.update(_usage_provider_snapshot(provider))
         if user is not None:
             snapshot.update(
                 {
@@ -610,53 +621,119 @@ def _build_metric_snapshot(
     snapshot.setdefault("provider_type", metric.provider_type)
     snapshot.setdefault("access_key", metric.access_key)
     snapshot.setdefault("api_key_is_custom", None)
-    # For cookie-authed traffic (no api_key) the gateway plugin provides the
-    # active tenant via the wire-format ``organization_id`` header — parse it
-    # back to int so the row carries its Org scope.
-    #
-    # The raw header is client-controlled, so it must be validated before it
-    # becomes an attribution: a spoofed / stale id would silently mis-attribute
-    # usage to the wrong (or a non-existent) principal. This branch is therefore
-    # gated on ``api_key is None`` — only the direct (cookie) path validates the
-    # header against ``get_tenant_context`` before stamping the metric (see
-    # ``_resolve_direct_consumer_org`` in ``api/middlewares.py``). The gateway /
-    # api_key path never trusts the raw header: a NULL-owner key leaves
-    # ``consumer_principal_id`` unset (above) and falls through to the
-    # personal-domain fallback below rather than the unvalidated header.
-    if (
-        "consumer_principal_id" not in snapshot
-        and api_key is None
-        and metric.organization_id
-    ):
-        try:
-            snapshot["consumer_principal_id"] = int(metric.organization_id)
-        except (TypeError, ValueError):
-            pass
-    # Fallback for no-Org traffic — attribute the usage to the caller's
-    # personal domain (their own USER-principal). This is the same rule for
-    # everyone, admin included: there is no active Org to bill, so consumption
-    # is personal. It covers
-    #   * OSS regular users (never in an Org; the OSS UI omits the header),
-    #   * cookie-authed Playground traffic with no Org header,
-    #   * admin / "All"-scope callers whose api_key has a NULL owner (the
-    #     api_key branch above intentionally leaves the field unset for them).
-    # Recording to the personal domain keeps NULL off new rows and mirrors the
-    # read side's self-scope filter (``consumer_principal_id == user.id OR IS
-    # NULL``) so the caller sees their own usage. Enterprise Org traffic is
-    # unaffected — either ``organization_id`` or the api_key owner is set, so
-    # this branch never runs. SYSTEM callers (worker-proxied inference) are
-    # left unattributed.
-    if (
-        "consumer_principal_id" not in snapshot
-        and user is not None
-        and user.kind == PrincipalType.USER
-    ):
-        snapshot["consumer_principal_id"] = user.id
+    consumer_id = _metric_consumer_fallback(user, api_key, verified_consumer_id)
+    if consumer_id is not None:
+        snapshot.setdefault("consumer_principal_id", consumer_id)
     return snapshot
 
 
+def _metric_consumer_fallback(user, api_key, verified_consumer_id):
+    """采用通过校验的无密钥归属，或将有效用户的消费归到个人域。"""
+    if api_key is None and verified_consumer_id is not None:
+        return verified_consumer_id
+    if user is not None and user.kind == PrincipalType.USER:
+        return user.id
+    return None
+
+
+def _metric_org_id(value) -> Optional[int]:
+    """仅解析数据库整数列可表示的正组织 ID。"""
+    return parse_strict_org_id(value)
+
+
+async def _with_verified_metric_orgs(metrics):
+    """取得独立的缓冲副本，并在入队前保留已验证的组织归属。"""
+    copied = [metric.model_copy() for metric in metrics]
+    pending = []
+    for metric in copied:
+        if metric.access_key or metric._verified_consumer_org_id is not None:
+            continue
+        org = _metric_org_id(metric.organization_id)
+        if org is None or metric.user_id is None:
+            continue
+        if has_authorized_org_grant(metric.user_id, org, request_id=metric.request_id):
+            metric._verified_consumer_org_id = org
+        elif metric.request_id:
+            pending.append((metric, org))
+    if pending:
+        async with async_session() as session:
+            for metric, org in pending:
+                if await has_persisted_org_grant(
+                    session, metric.user_id, org, metric.request_id
+                ):
+                    metric._verified_consumer_org_id = org
+    return copied
+
+
+def _metric_org_key(metric):
+    """区分已验证归属、原始组织声明和请求标识。"""
+    return (
+        metric.user_id,
+        metric.organization_id,
+        metric.request_id,
+        metric._verified_consumer_org_id,
+    )
+
+
+async def _valid_metric_org(session, user, org, *, request_id=None, verified=False):
+    """核对主体有效性，对已验证请求仅检查计量外键可用性。"""
+    if (
+        user is None
+        or user.kind != PrincipalType.USER
+        or not user.is_active
+        or user.deleted_at is not None
+    ):
+        return False
+    if org == user.id:
+        return True
+    principal = await Principal.one_by_id(session, org)
+    if (
+        principal is None
+        or principal.kind != PrincipalType.ORG
+        or principal.deleted_at is not None
+    ):
+        return False
+    if (
+        verified
+        or has_authorized_org_grant(user.id, org, request_id=request_id)
+        or await has_persisted_org_grant(session, user.id, org, request_id)
+    ):
+        return True
+    return principal.is_active and (
+        user.is_admin
+        or await _resolve_effective_org_role(session, user.id, org) is not None
+    )
+
+
+async def _verified_metric_orgs(session, metrics, users, keys):
+    """按请求复核无密钥消费归属，保留入队前已确认的组织。"""
+    candidates = {
+        _metric_org_key(m)
+        for m in metrics
+        if m.organization_id is not None and m.access_key not in keys
+    }
+    verified = {}
+    for key in candidates:
+        user_id, raw_org, request_id, verified_org = key
+        org = verified_org if verified_org is not None else _metric_org_id(raw_org)
+        if org is not None and await _valid_metric_org(
+            session,
+            users.get(user_id),
+            org,
+            request_id=request_id,
+            verified=verified_org is not None,
+        ):
+            verified[key] = org
+        else:
+            logger.warning(
+                "Ignoring unauthorized organization attribution for metric user %s",
+                user_id,
+            )
+    return verified
+
+
 async def _resolve_consumer_info_by_id(
-    session, api_keys, all_metrics, users
+    session, api_keys, verified_orgs, users
 ) -> Dict[int, tuple]:
     """``consumer_principal_id → (name, kind)`` for every consumer referenced by
     the batch.
@@ -671,17 +748,7 @@ async def _resolve_consumer_info_by_id(
     consumer_ids: set = {
         k.owner_principal_id for k in api_keys if k.owner_principal_id is not None
     }
-    # ``organization_id`` comes from the ``X-Organization-Id`` wire header, so it
-    # may be a non-numeric / empty string — coerce defensively (mirrors the
-    # guarded parse in _build_metric_snapshot) rather than crashing the batch.
-    for m in all_metrics:
-        org = getattr(m, "organization_id", None)
-        if not org:
-            continue
-        try:
-            consumer_ids.add(int(org))
-        except (TypeError, ValueError):
-            continue
+    consumer_ids.update(verified_orgs.values())
     consumer_ids |= {u.id for u in users}
     if not consumer_ids:
         return {}
@@ -694,6 +761,20 @@ async def _resolve_consumer_info_by_id(
         p.id: (p.name, p.kind.value if hasattr(p.kind, "value") else p.kind)
         for p in consumer_principals
     }
+
+
+async def _load_usage_models(session, names, ids):
+    """通过名称或 ID 查询本地模型，覆盖路由名不同于基础模型名的请求。"""
+    conditions = []
+    if names:
+        conditions.append(Model.name.in_(names))
+    if ids:
+        conditions.append(Model.id.in_(ids))
+    return await Model.all_by_fields(
+        session=session,
+        fields={},
+        extra_conditions=[or_(*conditions)] if conditions else [],
+    )
 
 
 async def store_usage_metrics(
@@ -717,18 +798,8 @@ async def store_usage_metrics(
     }
     async with async_session() as session:
         try:
-            # Load models by name OR id. LoRA requests carry the LoRA route
-            # name in `metric.model` (no Model row by that name), so the base
-            # model can only be reached via `metric.model_id`.
-            model_conditions = []
-            if dedup_model_names:
-                model_conditions.append(Model.name.in_(dedup_model_names))
-            if dedup_model_ids:
-                model_conditions.append(Model.id.in_(dedup_model_ids))
-            models = await Model.all_by_fields(
-                session=session,
-                fields={},
-                extra_conditions=[or_(*model_conditions)] if model_conditions else [],
+            models = await _load_usage_models(
+                session, dedup_model_names, dedup_model_ids
             )
             providers = await ModelProvider.all_by_fields(
                 session=session,
@@ -790,8 +861,11 @@ async def store_usage_metrics(
             cluster_names_by_id = {c.id: c.name for c in clusters}
             provider_by_id = {p.id: p for p in providers}
 
+            verified_orgs = await _verified_metric_orgs(
+                session, all_metrics, user_by_id, api_key_by_access_key
+            )
             consumer_info_by_id = await _resolve_consumer_info_by_id(
-                session, api_keys, all_metrics, users
+                session, api_keys, verified_orgs, users
             )
 
             for metric in metrics:
@@ -813,6 +887,7 @@ async def store_usage_metrics(
                     cluster_names_by_id,
                     route_name_by_id,
                     route_owner_by_id,
+                    verified_orgs.get(_metric_org_key(metric)),
                 )
                 prompt_tokens, completion_tokens = _resolve_usage_tokens(
                     metric, model_by_id.get(metric.model_id)
@@ -862,6 +937,7 @@ async def store_usage_metrics(
                     cluster_names_by_id,
                     route_name_by_id,
                     route_owner_by_id,
+                    verified_orgs.get(_metric_org_key(metric)),
                 )
                 prompt_tokens, completion_tokens = _resolve_usage_tokens(
                     metric, model_by_id.get(metric.model_id)

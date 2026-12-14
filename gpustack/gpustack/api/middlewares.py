@@ -33,7 +33,6 @@ from gpustack.server.metrics_collector import (
 )
 from gpustack.api.types.openai_ext import CreateEmbeddingResponseExt, CompletionExt
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -260,7 +259,11 @@ async def record_model_usage(
     # unvalidated id straight from the header would let a spoofed / stale value
     # violate that FK and roll back the whole usage flush batch.
     organization_id = None
-    if api_key is None:
+    verified_org = None
+    if api_key is None and hasattr(request.state, "billing_consumer_org"):
+        verified_org = request.state.billing_consumer_org
+        organization_id = str(verified_org) if verified_org is not None else None
+    elif api_key is None:
         raw_organization_id = request.headers.get("x-organization-id")
         if raw_organization_id:
             organization_id = await _resolve_direct_consumer_org(
@@ -290,9 +293,11 @@ async def record_model_usage(
         completed=True,
         started_at=int(started_at.timestamp() * 1000),
         completed_at=int(now.timestamp() * 1000),
+        request_id=request.headers.get("x-request-id"),
         user_id=user.id if user is not None else None,
         model_id=model.id,
         model_route_id=getattr(request.state, "model_route_id", None),
+        model_route_name=getattr(request.state, "model_route_name", None),
         # Capture cluster_id at request time so it survives a later model
         # delete; the unified flusher prefers this over re-reading the
         # live model row.
@@ -301,6 +306,7 @@ async def record_model_usage(
         operation=operation,
         organization_id=organization_id,
     )
+    metric._verified_consumer_org_id = verified_org
     await accumulate_gateway_metrics([metric])
 
 

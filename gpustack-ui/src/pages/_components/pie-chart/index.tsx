@@ -2,6 +2,7 @@ import useCoolColors from '@/hooks/use-cool-colors';
 import { Chart } from '@gpustack/core-ui/charts';
 import { formatLargeNumber } from '@gpustack/core-ui/utils';
 import { Empty, Spin, theme } from 'antd';
+import { escape } from 'lodash';
 import React, {
   useCallback,
   useEffect,
@@ -28,6 +29,12 @@ interface PieChartProps {
   // say what it counts — and a headline stat carrying the unit next to a donut
   // without it reads as two different numbers.
   totalUnit?: string;
+  /** 环形图中心总计数值的自定义格式化函数（支持高精货币格式） */
+  totalFormatter?: (value: number) => string;
+  /** 悬停 Tooltip 单项数值的自定义格式化函数 */
+  tooltipValueFormatter?: (value: number) => string;
+  /** 无数据时展示的本地化空态文案 */
+  emptyDescription?: string;
 }
 
 // Donut sits on the left; a vertical legend hugs it just to the right and
@@ -43,7 +50,10 @@ const PieChart: React.FC<PieChartProps> = ({
   colorOffset = 0,
   total,
   totalLabel,
-  totalUnit
+  totalUnit,
+  totalFormatter,
+  tooltipValueFormatter,
+  emptyDescription
 }) => {
   const { token } = theme.useToken();
   const chartRef = useRef<{ chart: any } | null>(null);
@@ -98,9 +108,9 @@ const PieChart: React.FC<PieChartProps> = ({
             <span class="tooltip-item">
               <span class="tooltip-item-name">
                 <span class="tooltip-item-dot" style="border-radius:50%;background-color:${params.color};"></span>
-                <span class="tooltip-item-title">${params.name}</span>:
+                <span class="tooltip-item-title">${escape(params.name)}</span>:
               </span>
-              <span class="tooltip-value">${formatLargeNumber(round2(params.value))} (${params.percent}%)</span>
+              <span class="tooltip-value">${escape(tooltipValueFormatter?.(params.value) ?? formatLargeNumber(round2(params.value)))} (${params.percent}%)</span>
             </span>
           </div>`;
         }
@@ -148,7 +158,7 @@ const PieChart: React.FC<PieChartProps> = ({
         }
       ]
     }),
-    [colors, data, token]
+    [colors, data, token, tooltipValueFormatter]
   );
 
   if (!data.length) {
@@ -165,7 +175,10 @@ const PieChart: React.FC<PieChartProps> = ({
         {loading ? (
           <Spin size="middle" />
         ) : (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={emptyDescription}
+          />
         )}
       </div>
     );
@@ -203,7 +216,7 @@ const PieChart: React.FC<PieChartProps> = ({
             lineHeight: 1.2
           }}
         >
-          {formatLargeNumber(displayTotal)}
+          {totalFormatter?.(displayTotal) ?? formatLargeNumber(displayTotal)}
           {totalUnit ? ` ${totalUnit}` : ''}
         </span>
         {totalLabel && (

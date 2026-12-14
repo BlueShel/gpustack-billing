@@ -41,6 +41,8 @@ export interface BarChartProps {
   tooltipMaxItems?: number;
   tooltipTotalLabel?: string;
   tooltipOverflowFormatter?: (count: number, value: number) => string;
+  /** 空态图展示的本地化提示文案（供计费等业务图表复用） */
+  emptyDescription?: string;
   onBarClick?: (xAxisValue: string) => void;
 }
 
@@ -406,7 +408,10 @@ const BarChart: React.FC<BarChartProps> = (props) => {
         {loading ? (
           <Spin size="middle" />
         ) : (
-          <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} />
+          <Empty
+            image={Empty.PRESENTED_IMAGE_SIMPLE}
+            description={props.emptyDescription}
+          />
         )}
       </div>
     );

@@ -33,7 +33,7 @@ Route → target phase:
 from contextlib import asynccontextmanager
 from typing import Dict, List, Optional, Union
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlmodel import select
 from starlette.responses import StreamingResponse
 
@@ -52,6 +52,7 @@ from gpustack.api.tenant import (
     assert_org_owned_writable,
     validate_owner_principal,
 )
+from gpustack.billing.budgets import guard
 from gpustack.gpu_instances import validate_k8s_object_name
 from gpustack.gpu_instances.placeholders import substitute_generated_placeholders
 from gpustack.routes.gpu_instance_persistent_volumes import resolve_pv_type_for_ctx
@@ -86,6 +87,10 @@ from gpustack.schemas.principals import platform_principal_id
 from gpustack.server.bus import EventType
 from gpustack.server.db import async_session
 from gpustack.server.deps import SessionDep, TenantContextDep
+from gpustack.utils.resource_usage import (
+    instance_resource_type,
+    parse_accelerator_count,
+)
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 router = APIRouter()
@@ -169,6 +174,7 @@ async def create_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     create_obj: GPUInstanceCreate,
+    request: Request = None,
 ):
     if create_obj.cluster_id is None:
         raise InvalidException(message="cluster_id is required")
@@ -198,7 +204,20 @@ async def create_gpu_instance(
             raise NotFoundException(message=not_found)
         assert_cluster_gpu_service(cluster)
 
-    persistent_volume_id = await _validate_create_obj(session, ctx, create_obj)
+    # 按算力实例资源类别检查消费方硬预算限额（若含持久卷模板，则由 _resolve_volume 统一拦截）。
+    resources = getattr(create_obj.spec, "resources", None)
+    accelerator = getattr(resources, "accelerator", None)
+    await guard.enforce_resource_request(
+        session,
+        request,
+        owner_principal_id=create_obj.owner_principal_id,
+        resource_category=instance_resource_type(parse_accelerator_count(accelerator)),
+        user=ctx.user,
+        actor_user_id=ctx.user.id,
+    )
+    persistent_volume_id = await _validate_create_obj(
+        session, ctx, create_obj, request=request
+    )
 
     type_snapshot = await _resolve_type_snapshot(
         session,
@@ -239,6 +258,7 @@ async def update_gpu_instance(
     ctx: TenantContextDep,
     id: int,
     update_obj: GPUInstanceUpdate,
+    request: Request = None,
 ):
     ret = ensure_writable(
         await GPUInstance.one_by_id(
@@ -248,7 +268,7 @@ async def update_gpu_instance(
         ctx,
     )
 
-    source = await _build_update_source(session, ctx, update_obj, ret)
+    source = await _build_update_source(session, ctx, update_obj, ret, request=request)
     if not source:
         return await _to_public_with_type(session, ret)
 
@@ -301,6 +321,7 @@ async def start_gpu_instance(
     session: SessionDep,
     ctx: TenantContextDep,
     id: int,
+    request: Request = None,
 ):
     """Mark the instance for starting."""
     return await _transition_to_phase(
@@ -310,6 +331,7 @@ async def start_gpu_instance(
         action="start",
         target_phase=GPUInstancePhase.STARTING,
         fail_message="Failed to start GPU instance",
+        request=request,
     )
 
 
@@ -348,6 +370,8 @@ async def _validate_create_obj(
     session: AsyncSession,
     ctx: TenantContext,
     create_obj: GPUInstanceCreate,
+    *,
+    request: Optional[Request] = None,
 ) -> Optional[int]:
     """Enforce create-time invariants that aren't expressible in the schema.
 
@@ -365,6 +389,7 @@ async def _validate_create_obj(
         ctx,
         owner_principal_id=create_obj.owner_principal_id,
         volume=create_obj.spec.volume,
+        request=request,
     )
 
 
@@ -374,6 +399,7 @@ async def _resolve_volume(
     *,
     owner_principal_id: int,
     volume: Optional[GPUInstanceVolume],
+    request: Optional[Request] = None,
 ) -> Optional[int]:
     """Validate a ``spec.volume`` selection and resolve it to a
     ``persistent_volume_id``. Shared by create and the stopped-instance spec
@@ -432,6 +458,15 @@ async def _resolve_volume(
         return pv.id
 
     if (template := volume.persistent_template) is not None:
+        # 通过模板自动新建持久卷前统一校验消费方持久卷硬预算限额。
+        await guard.enforce_resource_request(
+            session,
+            request,
+            owner_principal_id=owner_principal_id,
+            resource_category="persistent_volume",
+            user=ctx.user,
+            actor_user_id=ctx.user.id,
+        )
         existing = await GPUInstancePersistentVolume.first_by_fields(
             session=session,
             fields={
@@ -607,6 +642,8 @@ async def _build_update_source(
     ctx: TenantContext,
     update_obj: GPUInstanceUpdate,
     existing_obj: GPUInstance,
+    *,
+    request: Optional[Request] = None,
 ) -> dict:
     """Filter ``update_obj`` down to the fields that may actually change.
 
@@ -662,6 +699,7 @@ async def _build_update_source(
                 ctx,
                 owner_principal_id=existing_obj.owner_principal_id,
                 volume=new_spec.volume,
+                request=request,
             )
         # Resolve {{generated_*}} placeholders in the accepted spec, same as at
         # create: the stored spec must carry concrete values.
@@ -730,6 +768,7 @@ async def _transition_to_phase(
     action: str,
     target_phase: str,
     fail_message: str,
+    request: Optional[Request] = None,
 ) -> GPUInstancePublic:
     """Load + ownership-check the row, gate the transition by ``action``,
     stamp the target phase, and persist. Returns the updated payload with its
@@ -759,6 +798,19 @@ async def _transition_to_phase(
                     f"{current_phase or 'pending creation'} phase"
                 ),
             )
+        # 启动停机实例会重新产生算力计费，写库前按实例创建者与归属组织校验硬预算。
+        resources = getattr(ret.spec, "resources", None)
+        accelerator = getattr(resources, "accelerator", None)
+        await guard.enforce_resource_request(
+            session,
+            request,
+            owner_principal_id=ret.owner_principal_id,
+            resource_category=instance_resource_type(
+                parse_accelerator_count(accelerator)
+            ),
+            user=ctx.user,
+            actor_user_id=ret.creator_id,
+        )
 
     source = _build_update_phase_source(ret, target_phase)
 

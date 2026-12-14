@@ -102,6 +102,7 @@ def _key(**overrides):
         "scope": [PermissionScope.ALL],
         "allowed_model_names": None,
         "principal_kind": PrincipalType.USER,
+        "owner_principal_id": None,
     }
     fields.update(overrides)
     return SimpleNamespace(**fields)
@@ -131,6 +132,7 @@ def _row(**overrides):
         k.scope,
         k.allowed_model_names,
         k.principal_kind,
+        k.owner_principal_id,
     )
 
 
@@ -603,13 +605,21 @@ def test_the_route_gate_is_anchored():
 
 
 def test_startup_keeps_the_tables_the_database_owns():
+    """启动期保留非 PUBLIC 路由与本地认证表，并剥离 PUBLIC 规则与故障放行。"""
     live = WasmPluginSpec(
         defaultConfig={
             "local_auth": {"enabled": True, "keys": {"ak": {}}, "refs": {"7": {}}},
             "status_on_error": 500,
+            "billing_sync_generation": 123,
+            "failure_mode_allow_authenticated": True,
         },
         matchRules=[
-            WasmPluginMatchRule(ingress=["ns/r"], config={"access_policy": "public"}),
+            WasmPluginMatchRule(
+                ingress=["ns/r-public"], config={"access_policy": "public"}
+            ),
+            WasmPluginMatchRule(
+                ingress=["ns/r-authed"], config={"access_policy": "authed"}
+            ),
             WasmPluginMatchRule(ingress=["ns/hand-written"], config={}),
         ],
     )
@@ -618,20 +628,23 @@ def test_startup_keeps_the_tables_the_database_owns():
             "local_auth": {"enabled": True, "keys": {}, "refs": {}},
             "route_match_regexes": ["^ns/ai-route-route-"],
             "status_on_error": 403,
+            "failure_mode_allow_authenticated": True,
         },
         matchRules=[],
     )
 
     merged = ext_auth_init_spec_diff(live, expected)
 
-    # Carried over: re-deriving them costs a window where every key falls back
-    # to the server and PUBLIC routes lose local allow-through.
     assert merged.defaultConfig["local_auth"]["keys"] == {"ak": {}}
     assert merged.defaultConfig["local_auth"]["refs"] == {"7": {}}
-    assert [rule.ingress for rule in merged.matchRules] == [["ns/r"]]
-    # Refreshed from cfg.
+    assert [rule.ingress for rule in merged.matchRules] == [["ns/r-authed"]]
+    assert merged.defaultConfig["billing_sync_generation"] == 123
     assert merged.defaultConfig["status_on_error"] == 403
     assert merged.defaultConfig["route_match_regexes"] == ["^ns/ai-route-route-"]
+    assert merged.defaultConfig["failure_mode_allow_authenticated"] is False
+
+    fresh = ext_auth_init_spec_diff(None, expected)
+    assert fresh.defaultConfig["failure_mode_allow_authenticated"] is False
 
 
 def test_startup_strips_the_authorization_skip_flag():
@@ -658,7 +671,8 @@ def test_startup_strips_the_authorization_skip_flag():
             }
         },
         matchRules=[
-            WasmPluginMatchRule(ingress=["ns/r"], config={"access_policy": "authed"})
+            WasmPluginMatchRule(ingress=["ns/r"], config={"access_policy": "authed"}),
+            WasmPluginMatchRule(ingress=["ns/p"], config={"access_policy": "public"}),
         ],
     )
     expected = WasmPluginSpec(
@@ -667,6 +681,10 @@ def test_startup_strips_the_authorization_skip_flag():
     )
 
     merged = ext_auth_init_spec_diff(live, expected)
+
+    for spec in (merged, ext_auth_init_spec_diff(None, expected)):
+        assert spec.failStrategy == "FAIL_CLOSE"
+        assert spec.defaultConfig["failure_mode_allow_authenticated"] is False
 
     local_auth = merged.defaultConfig["local_auth"]
     assert "unrestricted" not in local_auth["keys"]["ak"]
@@ -719,9 +737,11 @@ def test_a_deployment_with_no_public_routes_stops_rewriting_the_cr():
         defaultConfig={
             "local_auth": {"enabled": True, "keys": {}, "refs": {}},
             "route_match_regexes": [r"^default/ai\-route\-route\-"],
+            "failure_mode_allow_authenticated": True,
         },
         # As the store hands it back: no matchRules at all.
         matchRules=None,
+        failStrategy="FAIL_OPEN",
     )
 
     updated = ext_auth_reconcile_spec_diff(
@@ -999,14 +1019,42 @@ def stub_reconcile_inputs(monkeypatch):
     """Point a reconciler's queries and its CR write at doubles."""
     from contextlib import asynccontextmanager
 
-    state = {"routes": [(42, "public")], "applied": []}
+    from gpustack.server import gateway_auth_reconciler as gateway
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(gateway, "_billing_permanent_gate", False)
+    monkeypatch.setattr(gateway, "_verify_envoy_dataplane", AsyncMock())
+    state = {
+        "routes": [(42, "public")],
+        "applied": [],
+        "hard_budget_scopes": [],
+        "generations": (0, 0, 0),
+    }
+
+    async def _generations(session):
+        return state["generations"]
+
+    async def _confirm(session, generation):
+        required, _, gate = state["generations"]
+        state["generations"] = (required, generation, gate)
+
+    monkeypatch.setattr(
+        "gpustack.server.gateway_auth_reconciler._gateway_generations", _generations
+    )
+    monkeypatch.setattr(
+        "gpustack.server.gateway_auth_reconciler._confirm_gateway_generation", _confirm
+    )
 
     @asynccontextmanager
     async def _session():
         yield object()
 
-    async def _tables(session, max_entries=0):
+    async def _tables(session, max_entries=0, *, hard_budget_scopes=()):
+        state["published_scopes"] = hard_budget_scopes
         return {}, {}
+
+    async def _hard_budget_scopes(session):
+        return state["hard_budget_scopes"]
 
     async def _routes(session):
         return state["routes"]
@@ -1018,6 +1066,10 @@ def stub_reconcile_inputs(monkeypatch):
 
     monkeypatch.setattr(
         "gpustack.server.gateway_auth_reconciler.async_session", _session
+    )
+    monkeypatch.setattr(
+        "gpustack.server.gateway_auth_reconciler._active_hard_budget_scopes",
+        _hard_budget_scopes,
     )
     monkeypatch.setattr(
         "gpustack.server.gateway_auth_reconciler.build_local_auth_tables", _tables
@@ -1277,4 +1329,317 @@ def test_the_server_withholds_a_ref_wherever_refs_would_be_empty(monkeypatch):
     for digest in (_STORED_DIGEST, None):
         assert not gateway_ref_indexable(
             _key(is_custom=True, secret_key_digest=digest), _principal()
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "scope, target, unrelated_must_check",
+    [
+        ("platform", None, True),
+        ("project", 17, True),
+        ("organization", 9, False),
+        ("user", 7, False),
+        ("api_key", 1, False),
+    ],
+)
+async def test_hard_budget_removes_local_authorization_skip(
+    scope, target, unrelated_must_check
+):
+    """存在生效硬预算时，受影响密钥必须移除本地免检标记以回源鉴权。"""
+    rows = [
+        _row(id=1, user_id=7, owner_principal_id=9, access_key="budgeted"),
+        _row(id=2, user_id=8, owner_principal_id=10, access_key="other"),
+    ]
+
+    keys, _ = await build_local_auth_tables(
+        _FakeSession(rows), hard_budget_scopes=[(scope, target)]
+    )
+
+    assert "unrestricted" not in keys["budgeted"]
+    assert ("unrestricted" not in keys["other"]) is unrelated_must_check
+
+
+@pytest.mark.asyncio
+async def test_hard_budget_removes_public_gateway_rules(stub_reconcile_inputs):
+    """存在生效硬预算时，网关必须下线 PUBLIC 免检规则并开启 fail-closed。"""
+    stub_reconcile_inputs["routes"] = [(42, "public"), (43, "authed")]
+    stub_reconcile_inputs["hard_budget_scopes"] = [("platform", None)]
+    reconciler = _live_reconciler()
+
+    await reconciler.reconcile()
+
+    assert reconciler._applied_state[2] == [(43, "authed")]
+    spec_diff = stub_reconcile_inputs["applied"][-1]["spec_diff"]
+    spec = spec_diff(None)
+    assert spec.failStrategy == "FAIL_CLOSE"
+    assert spec.defaultConfig["failure_mode_allow_authenticated"] is False
+
+    # 关闭硬预算后，reconciler 应恢复 PUBLIC 规则与默认故障放行配置。
+    stub_reconcile_inputs["hard_budget_scopes"] = []
+    await reconciler.reconcile()
+
+    assert reconciler._applied_state[2] == [(42, "public"), (43, "authed")]
+    restored_diff = stub_reconcile_inputs["applied"][-1]["spec_diff"]
+    restored = restored_diff(spec)
+    assert restored.failStrategy == "FAIL_OPEN"
+    assert restored.defaultConfig["failure_mode_allow_authenticated"] is True
+
+
+def test_ext_auth_forwards_organization_header():
+    """验证网关向服务端传递 Cookie 请求选择的组织。"""
+    from gpustack.gateway.ext_auth import ext_auth_default_config
+
+    cfg = ext_auth_default_config(_cfg(), MagicMock())
+    assert {"exact": "x-organization-id"} in cfg["authz"]["authorization_request"][
+        "allowed_headers"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_pending_generation_rejects_unmanaged_cr(
+    stub_reconcile_inputs, monkeypatch
+):
+    """CR 管理标签不匹配时拒绝写入且不确认数据库代际。"""
+    from unittest.mock import AsyncMock
+
+    from gpustack.gateway.utils import ensure_wasm_plugin
+
+    reconciler = _live_reconciler()
+    api = SimpleNamespace(
+        get_wasmplugin=AsyncMock(
+            return_value={
+                "metadata": {"name": "ext-auth", "labels": {"other": "owner"}},
+                "spec": {"defaultConfig": {}},
+            }
+        ),
+        create_wasmplugin=AsyncMock(),
+        edit_wasmplugin=AsyncMock(),
+    )
+    reconciler._extensions_api = api
+    stub_reconcile_inputs["generations"] = (1, 0, 1)
+    monkeypatch.setattr(
+        "gpustack.server.gateway_auth_reconciler.ensure_wasm_plugin", ensure_wasm_plugin
+    )
+    with pytest.raises(RuntimeError, match="is not managed"):
+        await reconciler.reconcile()
+    assert stub_reconcile_inputs["generations"] == (1, 0, 1)
+    api.create_wasmplugin.assert_not_awaited()
+    api.edit_wasmplugin.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_pending_generation_publishes_fail_closed_before_confirmation(
+    stub_reconcile_inputs,
+):
+    """即使没有激活预算，待确认代际也强制重新应用故障拒绝策略。"""
+    stub_reconcile_inputs["generations"] = (2, 1, 2)
+    reconciler = _live_reconciler()
+    await reconciler.reconcile()
+    assert stub_reconcile_inputs["generations"] == (2, 2, 2)
+    args = stub_reconcile_inputs["applied"][-1]
+    assert args["strict_managed"] is True
+    spec = args["spec_diff"](None)
+    assert spec.failStrategy == "FAIL_CLOSE"
+    assert spec.defaultConfig["billing_sync_generation"] == 2
+    assert spec.matchRules is None
+
+
+@pytest.mark.asyncio
+async def test_billing_permanent_gate_without_budgets(
+    stub_reconcile_inputs, monkeypatch
+):
+    """无硬预算时，计费插件仍要求服务端鉴权并撤回免检。"""
+    from gpustack.server import gateway_auth_reconciler as gateway
+
+    monkeypatch.setattr(gateway, "_billing_permanent_gate", True)
+    reconciler = _live_reconciler()
+    await reconciler.reconcile()
+    assert stub_reconcile_inputs["published_scopes"] == (("platform", None),)
+    spec = stub_reconcile_inputs["applied"][-1]["spec_diff"](None)
+    assert spec.failStrategy == "FAIL_CLOSE"
+    assert spec.defaultConfig["failure_mode_allow_authenticated"] is False
+    assert spec.matchRules is None
+    headers = spec.defaultConfig["authz"]["authorization_request"]["allowed_headers"]
+    assert {"exact": "x-request-id"} in headers
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_envoy_confirms_only_active_wasm_configuration(dynamic):
+    """内联和动态认证配置均须由活跃监听器引用。"""
+    import json
+    from gpustack.server.gateway_auth_reconciler import _config_dump_confirms_ext_auth
+
+    name = "higress-system.gpustack-ext-auth"
+    wasm = {
+        "name": name,
+        "typed_config": {
+            "config": {
+                "configuration": {
+                    "value": json.dumps(
+                        {
+                            "billing_sync_generation": 7,
+                            "failure_mode_allow_authenticated": False,
+                        }
+                    )
+                }
+            }
+        },
+    }
+    http_filter = {"name": name, "config_discovery": {}} if dynamic else wasm
+    chain = {"filters": [{"typed_config": {"http_filters": [http_filter]}}]}
+    active = {"listener": {"filter_chains": [chain]}}
+    listener = {"active_state": active}
+    dump = {
+        "configs": [
+            {"dynamic_listeners": [listener]},
+            {"ecds_filters": [{"ecds_filter": wasm}]} if dynamic else {},
+        ]
+    }
+
+    def confirms():
+        return _config_dump_confirms_ext_auth(
+            dump,
+            filter_name=name,
+            required_gen=7,
+            fail_closed=True,
+            expect_no_unrestricted=True,
+        )
+
+    assert confirms()
+    http_filter["disabled"] = True
+    assert not confirms()
+    del http_filter["disabled"]
+    for key in ("typed_per_filter_config", "per_filter_config"):
+        dump["configs"].append(
+            {
+                "virtual_hosts": [{key: {name: {"config": {"disabled": True}}}}],
+            }
+        )
+        assert not confirms()
+        dump["configs"].pop()
+    inner = wasm["typed_config"]["config"]["configuration"]
+    original = inner["value"]
+    inner["value"] = json.dumps(
+        {**json.loads(original), "_rules_": [{"disabled": True}]}
+    )
+    assert not confirms()
+    inner["value"] = original
+    default_chain = {"filters": [{"typed_config": {"http_filters": []}}]}
+    active["listener"]["default_filter_chain"] = default_chain
+    assert not confirms()
+    default_chain["filters"][0]["typed_config"]["http_filters"] = [http_filter]
+    assert confirms()
+    listener["warming_state"] = listener.pop("active_state")
+    assert not confirms()
+
+
+@pytest.mark.asyncio
+async def test_ensure_wasm_plugin_accepts_omitted_fail_close_default():
+    """Higress 回读省略零值 FAIL_CLOSE 时严格确认通过，且后续无变更跳过重复写入。"""
+    from unittest.mock import AsyncMock
+    from gpustack.gateway.utils import ensure_wasm_plugin, managed_labels
+
+    stored = {
+        "apiVersion": "extensions.higress.io/v1alpha1",
+        "kind": "WasmPlugin",
+        "metadata": {
+            "name": "gpustack-llm-ext-auth",
+            "namespace": "higress-system",
+            "labels": dict(managed_labels),
+        },
+        "spec": {
+            "defaultConfig": {"failure_mode_allow_authenticated": True},
+            "failStrategy": "FAIL_OPEN",
+        },
+    }
+
+    async def fake_edit(namespace, name, body):
+        dumped = body.model_dump(by_alias=True, exclude_none=True)
+        # 模拟 Higress apiserver 省略默认零值 FAIL_CLOSE 的回读响应。
+        if dumped["spec"].get("failStrategy") == "FAIL_CLOSE":
+            dumped["spec"].pop("failStrategy", None)
+        stored["spec"] = dumped["spec"]
+        return dict(stored)
+
+    api = SimpleNamespace(
+        get_wasmplugin=AsyncMock(side_effect=lambda **kwargs: dict(stored)),
+        edit_wasmplugin=AsyncMock(side_effect=fake_edit),
+    )
+
+    def spec_diff(cur):
+        cur.defaultConfig["failure_mode_allow_authenticated"] = False
+        cur.failStrategy = "FAIL_CLOSE"
+        return cur
+
+    await ensure_wasm_plugin(
+        api=api,
+        name="gpustack-llm-ext-auth",
+        namespace="higress-system",
+        spec_diff=spec_diff,
+        strict_managed=True,
+    )
+    assert api.edit_wasmplugin.await_count == 1
+    assert "failStrategy" not in stored["spec"]
+
+    # 后续 CR 未变化（failStrategy=None 对齐预期 FAIL_CLOSE）应跳过重复编辑。
+    await ensure_wasm_plugin(
+        api=api,
+        name="gpustack-llm-ext-auth",
+        namespace="higress-system",
+        spec_diff=spec_diff,
+        strict_managed=True,
+    )
+    assert api.edit_wasmplugin.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_ensure_wasm_plugin_rejects_retained_fail_open():
+    """请求 FAIL_CLOSE 但回读仍保留 FAIL_OPEN 时，严格写入校验仍应抛出异常。"""
+    from unittest.mock import AsyncMock
+    from gpustack.gateway.utils import ensure_wasm_plugin, managed_labels
+
+    stored = {
+        "apiVersion": "extensions.higress.io/v1alpha1",
+        "kind": "WasmPlugin",
+        "metadata": {
+            "name": "gpustack-llm-ext-auth",
+            "namespace": "higress-system",
+            "labels": dict(managed_labels),
+        },
+        "spec": {
+            "defaultConfig": {"failure_mode_allow_authenticated": True},
+            "failStrategy": "FAIL_OPEN",
+        },
+    }
+
+    async def fake_edit(namespace, name, body):
+        # 模拟未实际落地 FAIL_CLOSE、仍返回 FAIL_OPEN 的异常响应。
+        return {
+            **stored,
+            "spec": {
+                "defaultConfig": {"failure_mode_allow_authenticated": False},
+                "failStrategy": "FAIL_OPEN",
+            },
+        }
+
+    api = SimpleNamespace(
+        get_wasmplugin=AsyncMock(return_value=dict(stored)),
+        edit_wasmplugin=AsyncMock(side_effect=fake_edit),
+    )
+
+    def spec_diff(cur):
+        cur.defaultConfig["failure_mode_allow_authenticated"] = False
+        cur.failStrategy = "FAIL_CLOSE"
+        return cur
+
+    from tenacity import stop_after_attempt
+
+    with pytest.raises(RuntimeError, match="did not confirm the requested spec"):
+        await ensure_wasm_plugin.retry_with(stop=stop_after_attempt(1), reraise=True)(
+            api=api,
+            name="gpustack-llm-ext-auth",
+            namespace="higress-system",
+            spec_diff=spec_diff,
+            strict_managed=True,
         )

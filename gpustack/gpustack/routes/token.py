@@ -1,5 +1,6 @@
 import logging
 from datetime import timedelta
+from decimal import Decimal
 from typing import Optional, Annotated, Tuple
 from fastapi.security import HTTPAuthorizationCredentials
 from fastapi import APIRouter, Request, Response, Depends
@@ -8,6 +9,11 @@ from gpustack.api.exceptions import (
     ForbiddenException,
     UnauthorizedException,
     BadRequestException,
+)
+from gpustack.billing.budgets import guard
+from gpustack.billing.org_grants import (
+    persist_authorized_org_grant,
+    require_org_grant_request_id,
 )
 from gpustack.server.services import ModelRouteService, UserService
 from gpustack.schemas.api_keys import ApiKey
@@ -128,72 +134,95 @@ async def _resolve_caller(
     )
 
 
+def _cached_consumer(
+    jwt_manager: JWTManager,
+    cached: str,
+    model_name: str,
+    request_conn: str,
+    org_header: str = "",
+) -> Optional[Tuple[str, Optional[int]]]:
+    """只接受签名有效、模型匹配、组织 ID 合法且绑定到当前连接的标记。"""
+    try:
+        data = jwt_manager.decode_jwt_data(cached)
+    except Exception:
+        return None
+
+    if not isinstance(data, dict) or data.get("org_header", "") != org_header:
+        return None
+    consumer = data.get("consumer")
+    if data.get("model") != model_name or not isinstance(consumer, str):
+        return None
+    org_id = data.get("org_id")
+    if org_id is not None and (not isinstance(org_id, int) or isinstance(org_id, bool)):
+        return None
+    marker_conn = data.get("conn")
+    if marker_conn and marker_conn == request_conn:
+        return consumer, org_id
+    if not marker_conn:
+        logger.debug(
+            "Gateway auth-cache marker for consumer %r on model %r "
+            "carries no connection binding; not honoured",
+            consumer,
+            model_name,
+        )
+    else:
+        logger.info(
+            "Gateway auth-cache marker for consumer %r on model %r "
+            "presented on a different connection than it was minted "
+            "on; not honoured",
+            consumer,
+            model_name,
+        )
+    return None
+
+
+def _auth_cache_ttl(budget_ratio: Optional[Decimal]) -> int:
+    """根据硬预算消耗比例计算网关认证缓存标记的有效期（秒）。"""
+    if budget_ratio is None:
+        return 300
+    return 5 if budget_ratio >= 95 else 30
+
+
+async def _try_cached_marker_auth(
+    request: Request,
+    session: SessionDep,
+    jwt_manager: JWTManager,
+    request_conn: str,
+) -> Optional[Response]:
+    """校验网关认证缓存标记并执行硬预算检查，命中时直接返回放行响应。"""
+    cached = request.headers.get(AUTH_CACHE_HEADER)
+    request_model = request.headers.get("x-higress-llm-model")
+    if not cached or not request_model:
+        return None
+    identity = _cached_consumer(
+        jwt_manager,
+        cached,
+        request_model,
+        request_conn,
+        request.headers.get("x-organization-id") or "",
+    )
+    if identity is None:
+        return None
+    consumer, org_id = identity
+    gateway_token_auth(request)
+    await guard.enforce_for_gateway_marker(
+        session, request, consumer, request_model, owner_principal_id=org_id
+    )
+    return Response(status_code=200, headers={"X-Mse-Consumer": consumer})
+
+
 @router.get("")
 async def server_auth(
     request: Request,
     session: SessionDep,
 ):
     jwt_manager: JWTManager = request.app.state.jwt_manager
-    cached = request.headers.get(AUTH_CACHE_HEADER)
-    request_model = request.headers.get("x-higress-llm-model")
     request_conn = request.headers.get(GATEWAY_DOWNSTREAM_CONN_HEADER, "")
-    if cached and request_model:
-        try:
-            data = jwt_manager.decode_jwt_data(cached)
-            # This is where an unresolved caller's marker is honoured on its
-            # fallback pass: the plugin cannot verify a server-signed marker
-            # (the two use different keys) so it forwards it here, and the
-            # server resolves it. A resolved caller's marker never reaches this
-            # point -- the plugin verifies its own and never asks.
-            #
-            # The marker rides the upstream request, so a worker or third-party
-            # provider that received one could otherwise replay it here on a
-            # connection of its own. Binding it to the connection it was minted
-            # on is what stops that: the plugin sends the current connection on
-            # every call, and only the genuine fallback -- an internal redirect
-            # on the same client connection -- carries the one the marker names.
-            # An empty binding binds nothing, so it is refused rather than
-            # matched, which is also the plugin's posture when no address is
-            # available.
-            marker_conn = data.get("conn") or ""
-            if data.get("model") == request_model:
-                if marker_conn and marker_conn == request_conn:
-                    logger.debug(
-                        "Gateway auth-cache hit for consumer %r on model %r; "
-                        "honoured on its minting connection, re-authentication "
-                        "skipped",
-                        data.get("consumer"),
-                        request_model,
-                    )
-                    return Response(
-                        status_code=200,
-                        headers={"X-Mse-Consumer": data["consumer"]},
-                    )
-                # Model matches but the connection binding does not, so the
-                # marker is not honoured and the request falls through to normal
-                # authentication. Two shapes, logged apart because only one is
-                # notable: an absent binding is benign -- a marker minted with no
-                # source.address, or by a server predating this field during a
-                # rolling upgrade -- while a *present but different* connection is
-                # what a marker replayed from elsewhere looks like, and should be
-                # rare enough in isolation to be worth an INFO line.
-                if not marker_conn:
-                    logger.debug(
-                        "Gateway auth-cache marker for consumer %r on model %r "
-                        "carries no connection binding; not honoured",
-                        data.get("consumer"),
-                        request_model,
-                    )
-                else:
-                    logger.info(
-                        "Gateway auth-cache marker for consumer %r on model %r "
-                        "presented on a different connection than it was minted "
-                        "on; not honoured",
-                        data.get("consumer"),
-                        request_model,
-                    )
-        except Exception:
-            pass
+    cached_response = await _try_cached_marker_auth(
+        request, session, jwt_manager, request_conn
+    )
+    if cached_response is not None:
+        return cached_response
 
     user, api_key, consumer, identity_asserted = await _resolve_caller(request, session)
 
@@ -244,13 +273,26 @@ async def server_auth(
     # another connection. Empty when the plugin had no address to send; such a
     # marker simply never satisfies the verify path, matching the plugin's own
     # "no address, no marker" behaviour.
+    # 解析消费归属组织并签名写入网关缓存标记，确保回退路径沿用同一组织预算。
+    org_id = await guard.resolve_consumer_scope(session, request, user, api_key)
+    budget_ratio = await guard.enforce_resource_request(
+        session,
+        request,
+        model_name=model_name,
+        owner_principal_id=org_id,
+        user=user,
+        api_key=api_key,
+    )
+    ttl = _auth_cache_ttl(budget_ratio)
     cache_token = jwt_manager.create_token(
         {
             "consumer": consumer,
             "model": model_name,
             "conn": request_conn,
+            "org_id": org_id,
+            "org_header": request.headers.get("x-organization-id") or "",
         },
-        expires_delta=timedelta(minutes=5),
+        expires_delta=timedelta(seconds=ttl),
     )
     # Neither the upstream credential nor a cookie override travels here any
     # more. ai-proxy holds the credential statically in ``apiTokens``, and the
@@ -279,7 +321,17 @@ async def server_auth(
         # marker naming that ref, then rejects its own marker on the fallback
         # pass and falls back to a credential ai-proxy has already replaced.
         headers[GATEWAY_ASSERTED_KEY_REF_HEADER] = str(api_key.id)
+    await _persist_gateway_consumer_grant(session, request, user, api_key, org_id)
     return Response(status_code=200, headers=headers)
+
+
+async def _persist_gateway_consumer_grant(session, request, user, api_key, org_id):
+    """仅可信网关可以为跨组织请求签发持久计量回执。"""
+    if api_key is not None or user is None or org_id in (None, user.id):
+        return
+    request_id = require_org_grant_request_id(request.headers.get("x-request-id"))
+    gateway_token_auth(request)
+    await persist_authorized_org_grant(session, user.id, org_id, request_id)
 
 
 async def worker_auth(
