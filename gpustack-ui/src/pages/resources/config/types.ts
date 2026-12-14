@@ -1,0 +1,181 @@
+export interface Gpu {
+  uuid: string;
+  name: string;
+  vendor: string;
+  index: number;
+  core: {
+    total: number;
+    allocated: number;
+    utilization_rate: number;
+  };
+  memory: {
+    total: number;
+    allocated: number;
+    used: number;
+    utilization_rate: number;
+  };
+  temperature: number;
+}
+
+export interface GPUDeviceItem {
+  uuid: string;
+  name: string;
+  vendor: string;
+  // device runtime backend, e.g. cuda / rocm / cann
+  type?: string;
+  index: number;
+  core: {
+    total: number;
+    utilization_rate: number;
+  };
+  memory: {
+    total: number;
+    utilization_rate: number;
+    is_unified_memory: boolean;
+    used: number;
+    allocated: number;
+  };
+  temperature: number;
+  id: string;
+  worker_id: number;
+  worker_name: string;
+  worker_ip: string;
+  cluster_id?: number;
+  // Denormalized from the parent worker → cluster on the wire so
+  // per-row tenant filtering works without joining.
+  owner_principal_id?: number | null;
+}
+
+export interface Filesystem {
+  name: string;
+  mount_point: string;
+  mount_from: string;
+  total: number;
+  used: number;
+  free: number;
+  available: number;
+}
+
+export interface Kernel {
+  name: string;
+  release: string;
+  version: string;
+  architecture: string;
+}
+
+export interface WorkerLabelOption {
+  key: string;
+  values: string[];
+}
+
+export interface ListItem {
+  name: string;
+  hostname: string;
+  address: string;
+  labels: Record<string, string>;
+  state: string;
+  ip: string;
+  cluster_id: number;
+  // Denormalized from the parent cluster on the wire so per-row
+  // tenant filtering works without joining.
+  owner_principal_id?: number | null;
+  state_message: string;
+  ssh_key_id: string;
+  // Provider-recorded facts about the backing cloud instance. `ssh_endpoint`
+  // is only present when SSH does not answer on `advertise_address:22` — see
+  // `resolveSSHAccess` in `utils/ssh-access.ts`.
+  provider_config?: {
+    ssh_endpoint?: {
+      host: string;
+      port: number;
+      user?: string;
+    };
+    [key: string]: any;
+  } | null;
+  advertise_address: string;
+  provision_progress: string;
+  system_reserved?: { ram?: number | null; vram?: number | null } | null;
+  worker_version: string;
+  maintenance: {
+    enabled: boolean;
+    message: string;
+  };
+  status: {
+    cpu: {
+      total: number;
+      allocated: number;
+      utilization_rate: number;
+    };
+    memory: {
+      total: number;
+      used: number;
+      allocated: number;
+      is_unified_memory?: boolean;
+    };
+    gpu_devices: GPUDeviceItem[];
+    swap: {
+      total: number;
+      used: number;
+    };
+    filesystem: Filesystem[];
+    os: {
+      name: string;
+      version: string;
+    };
+    kernel: Kernel;
+    // Location facts the runtime read off the hardware (today: the NVIDIA
+    // NVLink clique), keyed like labels. A label with the same key wins.
+    topology_facts?: Record<string, string> | null;
+    uptime: {
+      uptime: number;
+      boot_time: string;
+    };
+  };
+  id: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ModelFile {
+  source: string;
+  huggingface_repo_id: string;
+  huggingface_filename: string;
+  ollama_library_model_name: string;
+  model_scope_model_id: string;
+  model_scope_file_path: string;
+  local_path: string;
+  local_dir: string;
+  worker_id: number;
+  owner_principal_id?: number | null;
+  size: number;
+  download_progress: number;
+  resolved_paths: string[];
+  state: string;
+  state_message: string;
+  id: number;
+  created_at: string;
+  updated_at: string;
+  is_lora: boolean;
+}
+
+export interface ModelFileFormData {
+  source: string;
+  huggingface_repo_id: string;
+  huggingface_filename: string;
+  ollama_library_model_name: string;
+  model_scope_model_id: string;
+  model_scope_file_path: string;
+  local_path: string;
+  local_dir: string;
+  is_lora: boolean;
+}
+
+export interface WorkerLabelsFormData {
+  labels: Record<string, string>;
+  name: string;
+}
+
+export interface WorkerLabelsUpdate {
+  worker_ids: number[];
+  labels: Record<string, string>;
+}

@@ -1,0 +1,16 @@
+build/
+dist/
+
+**/__pycache__/
+.mypy_cache/
+
+**/third_party/bin
+*.ma
+
+.cache/
+.python-version
+.data
+
+# Offline docs are built in their own stage.
+gpustack/help/
+mkdocs.offline.generated.yml

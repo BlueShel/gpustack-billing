@@ -1,0 +1,260 @@
+.ground-left-wrapper.decision {
+  .center {
+    height: 100%;
+    // Retain access to both editors when the answer pane leaves little space.
+    overflow-y: auto;
+  }
+
+  .decision-input-region {
+    height: 100%;
+    // Two 40px headers, 72px editor bodies, borders, gap and outer padding.
+    min-height: 276px;
+    padding-inline: var(--layout-content-inlinepadding);
+    padding-top: 16px;
+    padding-bottom: 16px;
+  }
+
+  .decision-workspace {
+    height: 100%;
+    min-height: 0;
+  }
+
+  .decision-splitter-wrap {
+    flex: 1;
+    min-height: 0;
+  }
+
+  .decision-splitter > .ant-splitter-bar {
+    height: 2px;
+    background-color: var(--ant-color-border-secondary);
+
+    .ant-splitter-bar-dragger::before,
+    .ant-splitter-bar-dragger:hover::before,
+    .ant-splitter-bar-dragger-active::before {
+      height: 2px;
+      background-color: transparent;
+    }
+  }
+
+  .decision-split-handle {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 12px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--ant-border-radius-sm);
+    color: var(--ant-color-text-secondary);
+    cursor: row-resize;
+
+    &:hover {
+      color: var(--ant-color-primary);
+    }
+
+    &:focus-visible {
+      outline: 2px solid var(--ant-color-primary);
+      outline-offset: 2px;
+    }
+  }
+
+  .decision-token-strip {
+    min-width: 0;
+
+    .reference-params {
+      height: auto;
+      white-space: nowrap;
+    }
+  }
+
+  .editor-panel {
+    --decision-editor-radius: 6px;
+    flex: 3;
+    min-height: 114px;
+    min-width: 0;
+    border: 1px solid var(--ant-color-border);
+    border-radius: var(--decision-editor-radius);
+  }
+
+  .editor-header {
+    flex: none;
+    height: 40px;
+    gap: var(--ant-margin-xs);
+    padding: 6px var(--ant-padding-sm);
+    border-bottom: 1px solid var(--ant-color-border-secondary);
+    border-radius: calc(var(--decision-editor-radius) - 1px)
+      calc(var(--decision-editor-radius) - 1px) 0 0;
+    background-color: var(--ant-color-fill-quaternary);
+
+    h3 {
+      flex: none;
+      white-space: nowrap;
+    }
+  }
+
+  .editor-actions {
+    flex: 1;
+    min-width: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+
+    .ant-btn {
+      flex: none;
+    }
+
+    &::-webkit-scrollbar {
+      height: 3px;
+    }
+  }
+
+  .state-editor {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    border-radius: 0 0 calc(var(--decision-editor-radius) - 1px)
+      calc(var(--decision-editor-radius) - 1px);
+  }
+
+  .questions-editor-wrap {
+    flex: 5;
+    margin-top: var(--ant-margin);
+  }
+
+  .questions-editor {
+    flex: 1;
+    min-height: 0;
+    overflow: hidden;
+    border-radius: 0 0 calc(var(--decision-editor-radius) - 1px)
+      calc(var(--decision-editor-radius) - 1px);
+  }
+
+  .answers-region {
+    height: 100%;
+    min-height: 0;
+  }
+
+  .answers-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    column-gap: var(--ant-margin-xs);
+    flex: none;
+    height: 40px;
+    padding-inline: var(--layout-content-inlinepadding);
+    border-bottom: 1px solid var(--ant-color-border-secondary);
+    background-color: var(--ant-color-fill-quaternary);
+
+    > h3 {
+      justify-self: start;
+    }
+
+    > .ant-btn {
+      justify-self: end;
+    }
+  }
+
+  .answers-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+
+    &[hidden] {
+      display: none;
+    }
+  }
+
+  .answers-content {
+    min-height: 100%;
+    padding: var(--ant-padding) var(--layout-content-inlinepadding);
+
+    &.is-empty {
+      display: grid;
+      place-items: center;
+    }
+  }
+
+  .decision-answer-placeholder {
+    color: var(--ant-color-text-tertiary);
+  }
+
+  .decision-run-bar {
+    flex: none;
+    padding: var(--ant-padding-sm) var(--layout-content-inlinepadding);
+    border-top: 1px solid var(--ant-color-border-secondary);
+    background-color: var(--ant-color-bg-container);
+  }
+
+  .decision-run-description {
+    flex: 1;
+    min-width: 0;
+    color: var(--ant-color-text-secondary);
+  }
+
+  .decision-run-description .anticon {
+    flex: none;
+  }
+
+  .decision-run-button {
+    min-width: 112px;
+  }
+
+  // Question editing lives in the monaco JSON editor; only the answer
+  // rendering carries local styles here.
+
+  .answer-card {
+    border: 1px solid var(--ant-color-border-secondary);
+    border-radius: var(--border-radius-base);
+    padding: 12px;
+    margin-bottom: 12px;
+    background-color: var(--ant-color-bg-container);
+  }
+
+  // Rows are ant Flex (align/gap via props); CSS keeps the row spacing and
+  // the children's own (item) styles.
+  .probability-row {
+    margin-bottom: 6px;
+
+    .probability-name {
+      flex: none;
+      max-width: 280px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .probability-bar-track {
+      flex: 1;
+      height: 6px;
+      border-radius: 3px;
+      background-color: var(--ant-color-fill-tertiary);
+      overflow: hidden;
+    }
+
+    .probability-bar {
+      height: 100%;
+      border-radius: 3px;
+      background-image: linear-gradient(
+        90deg,
+        var(--ant-blue-5) 0%,
+        var(--ant-blue-2) 100%
+      );
+    }
+
+    .probability-value {
+      flex: none;
+      width: 56px;
+      text-align: right;
+      color: var(--ant-color-text-secondary);
+    }
+  }
+
+  .answer-raw {
+    margin: 0;
+    padding: 8px;
+    border-radius: var(--border-radius-base);
+    background-color: var(--ant-color-fill-quaternary);
+    font-size: 12px;
+    overflow: auto;
+    max-height: 240px;
+  }
+}

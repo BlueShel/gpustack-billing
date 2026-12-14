@@ -1,0 +1,34 @@
+apiVersion: v2
+name: gpustack-chart
+version: 0.1.0
+description: A Helm chart for gpustack
+appVersion: "2.2.0"
+keywords:
+  - ai
+  - gpu
+  - stack
+home: https://github.com/gpustack/gpustack
+sources:
+  - https://github.com/gpustack/gpustack
+icon: https://docs.gpustack.ai/2.0/assets/logo.png
+kubeVersion: ">=1.30.0-0"
+annotations:
+  artifacthub.io/links: |
+    - name: GitHub
+      url: https://github.com/gpustack/gpustack
+dependencies:
+  - name: higress-core
+    version: "2.1.9"
+    repository: "https://higress.io/helm-charts"
+    condition: higress-core.enabled
+  # The operator's chart version and appVersion are kept equal upstream, and its
+  # image tag defaults to `v<appVersion>`, so this pin selects the operator image
+  # as well. It must track `__operator_version__` in gpustack/__init__.py —
+  # asserted by tests/charts/test_operator_version_pin.py and patched by CI.
+  #
+  # Gated on `worker.enabled`: the operator exists to run worker workloads, so a
+  # server-only install has no use for it.
+  - name: gpustack-operator
+    version: "0.10.0"
+    repository: "https://docs.gpustack.ai/gpustack-operator/charts"
+    condition: worker.enabled
